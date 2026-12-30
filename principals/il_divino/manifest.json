@@ -1,0 +1,252 @@
+{
+  "schema_version": 1,
+  "identity": {
+    "id": "il_divino",
+    "name": "Il Divino",
+    "version": "1.0.0",
+    "description": "Open research, data and model-development programme for models with strong web-interface design sense."
+  },
+  "harness_compatibility": {
+    "contract_versions": ["1"]
+  },
+  "modalities": ["text", "image", "html"],
+  "capabilities": [
+    {
+      "id": "composition",
+      "description": "Reason about layout composition, hierarchy, spacing, alignment and visual balance.",
+      "purposes": ["research", "retrieval", "training", "evaluation", "derivation", "publication"],
+      "modalities": ["text", "image", "html"],
+      "trust": "principal",
+      "disclosure": "purpose_bound"
+    },
+    {
+      "id": "visual_perception",
+      "description": "Inspect rendered pages and extract observable visual properties.",
+      "purposes": ["research", "retrieval", "training", "evaluation", "derivation", "publication"],
+      "modalities": ["text", "image", "html"],
+      "trust": "principal",
+      "disclosure": "purpose_bound"
+    },
+    {
+      "id": "typography",
+      "description": "Evaluate type hierarchy, measure, leading, rendering and font delivery.",
+      "purposes": ["research", "retrieval", "training", "evaluation", "derivation", "publication"],
+      "modalities": ["text", "image", "html"],
+      "trust": "principal",
+      "disclosure": "purpose_bound"
+    },
+    {
+      "id": "design_history",
+      "description": "Situate design patterns and sources within documented design history.",
+      "purposes": ["research", "retrieval", "training", "evaluation", "derivation", "publication"],
+      "modalities": ["text", "image"],
+      "trust": "principal",
+      "disclosure": "purpose_bound"
+    },
+    {
+      "id": "colour",
+      "description": "Assess colour harmony, contrast, semantic use and accessibility constraints.",
+      "purposes": ["research", "retrieval", "training", "evaluation", "derivation", "publication"],
+      "modalities": ["text", "image", "html"],
+      "trust": "principal",
+      "disclosure": "purpose_bound"
+    },
+    {
+      "id": "accessibility",
+      "description": "Evaluate contrast, focus, semantics, motion safety and assistive-technology constraints.",
+      "purposes": ["research", "retrieval", "training", "evaluation", "derivation", "publication"],
+      "modalities": ["text", "image", "html"],
+      "trust": "principal",
+      "disclosure": "purpose_bound"
+    },
+    {
+      "id": "criticism",
+      "description": "Separate defensible evidence-backed findings from unsupported preference.",
+      "purposes": ["research", "retrieval", "training", "evaluation", "derivation", "publication"],
+      "modalities": ["text", "image", "html"],
+      "trust": "principal",
+      "disclosure": "purpose_bound"
+    },
+    {
+      "id": "aesthetic_evaluation",
+      "description": "Apply the versioned aesthetic rubric through a declarative evaluator extension.",
+      "purposes": ["evaluation", "research"],
+      "modalities": ["text", "image", "html"],
+      "trust": "protected",
+      "disclosure": "purpose_bound",
+      "extension": "aesthetic_rubric_v1"
+    }
+  ],
+  "policies": {
+    "programmes": {
+      "version": "1.0.0",
+      "reference": "docs/roadmap.md"
+    },
+    "ontology": {
+      "version": "0.1.0",
+      "reference": "docs/rubrics/aesthetic_v1.md"
+    },
+    "evaluation_policy": {
+      "version": "1.0.0",
+      "reference": "docs/benchmark.md"
+    },
+    "model_selection": {
+      "version": "1.0.0",
+      "reference": "docs/model_profiles"
+    }
+  },
+  "data_domains": [
+    "web_ui_design",
+    "visual_perception",
+    "typography",
+    "design_history",
+    "colour",
+    "accessibility",
+    "design_criticism"
+  ],
+  "programmes": [
+    {
+      "id": "composition",
+      "title": "Composition",
+      "capability": "composition",
+      "description": "Layout hierarchy, spacing, alignment and visual balance in rendered web interfaces."
+    },
+    {
+      "id": "visual_perception",
+      "title": "Visual perception",
+      "capability": "visual_perception",
+      "description": "Observable properties of rendered interfaces and what they support."
+    },
+    {
+      "id": "typography",
+      "title": "Typography",
+      "capability": "typography",
+      "description": "Type hierarchy, measure, leading, rendering and delivery."
+    },
+    {
+      "id": "design_history",
+      "title": "Design history",
+      "capability": "design_history",
+      "description": "Documented provenance and historical context for design patterns."
+    },
+    {
+      "id": "colour",
+      "title": "Colour",
+      "capability": "colour",
+      "description": "Colour harmony, contrast, semantics and accessibility."
+    },
+    {
+      "id": "accessibility",
+      "title": "Accessibility",
+      "capability": "accessibility",
+      "description": "Contrast, focus, semantics, motion safety and assistive-technology constraints."
+    },
+    {
+      "id": "criticism",
+      "title": "Criticism",
+      "capability": "criticism",
+      "description": "Evidence-backed design criticism that separates findings from preference."
+    }
+  ],
+  "execution_scope": {
+    "allowed_executors": ["broker", "local_sandbox"],
+    "network": false,
+    "disclosure": "purpose_bound",
+    "authority_executor": "broker"
+  },
+  "extensions": [
+    {
+      "id": "aesthetic_rubric_v1",
+      "kind": "evaluator",
+      "adapter": "rubric_judge",
+      "version": "1.0.0",
+      "prerequisites": ["dataset:ds_webui_20261229_14", "rubric:aesthetic_v1"]
+    }
+  ],
+  "domain": {
+    "representation": {
+      "sample_schema": "docs/schemas/design_sample.json",
+      "annotation_schema": "docs/schemas/annotation_record.json",
+      "render_schema": "docs/schemas/render_record.json",
+      "signal_schema": "docs/schemas/signal_record.json",
+      "curated_export_schema": "docs/schemas/curated_export_manifest.json",
+      "rubric_reference": "docs/rubrics/aesthetic_v1.md"
+    },
+    "ontology": {
+      "elements": [
+        "rendered web interface sample",
+        "source provenance entry",
+        "render record",
+        "design signal measurement",
+        "rubric axis and anchor",
+        "annotation record",
+        "evidence-linked finding",
+        "competing reading"
+      ],
+      "relationships": [
+        "sample derives_from source",
+        "render evidences sample appearance",
+        "signal measures render property",
+        "annotation applies rubric axis to sample",
+        "finding cites signal, render and rubric anchor",
+        "competing_reading contests finding interpretation"
+      ],
+      "intent": [
+        "evaluate whether an interface is defensible as good design for its stated purpose",
+        "separate observed craft from unsupported taste preference"
+      ],
+      "constraints": [
+        "claims require render or signal evidence",
+        "held-out evaluation examples never enter training exports",
+        "source licence eligibility governs trainability",
+        "rendering is untrusted content and never authority"
+      ],
+      "principles": [
+        "observable evidence over assertion",
+        "accessibility is part of quality, not an optional axis",
+        "competing readings are recorded rather than suppressed",
+        "corrections create new records with supersedes"
+      ],
+      "competing_readings": [
+        "a minimalist layout may be restraint or incompleteness depending on task intent",
+        "high originality may conflict with usability and consistency",
+        "motion can add feedback or become slop depending on reduced-motion support"
+      ]
+    },
+    "source_eligibility": {
+      "licence_statuses_trainable": ["permissive", "attribution"],
+      "share_alike_policy": "tracked distinctly and never trainable by default; derivatives carry the same terms",
+      "unverified_policy": "excluded from training data until licence evidence is recorded",
+      "robots_opt_out_required": true,
+      "ai_opt_out_required": true,
+      "source_registry": "data/sources.yaml",
+      "licence_gate": "src/ildivino/licensing.py",
+      "collection_gate": "src/ildivino/collect.py"
+    },
+    "source_permissions": {
+      "trainable_flag_must_agree_with_licence": true,
+      "research_eval_only_sources_excluded_from_training": true,
+      "redistribution_requires_explicit_decision": true,
+      "redistribution_decision_reference": "docs/decisions/dataset_redistribution.md"
+    },
+    "evaluation_protection": {
+      "protected_kinds": ["evaluations", "holdout_exports"],
+      "allowed_purposes": ["evaluation"],
+      "publication_requires_protected_approval": true,
+      "holdout_registry": "data/holdout.json",
+      "export_guard": "fail_closed: src/ildivino/holdout.py"
+    },
+    "expert_standards": {
+      "defensible_findings": [
+        "finding cites a render record or measured signal and the applicable rubric anchor",
+        "finding records its confidence and any competing reading",
+        "deterministic export contains provenance, rubric version and judge contract"
+      ],
+      "preference": [
+        "taste judgement without render or signal evidence",
+        "unsupported style assertion presented as a finding"
+      ],
+      "rule": "A finding must cite observable render or signal evidence and a rubric anchor; preference is labelled as opinion and cannot carry release or training eligibility."
+    }
+  }
+}
