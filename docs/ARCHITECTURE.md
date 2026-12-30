@@ -43,12 +43,11 @@ records its version and declared prerequisites; unsupported parameters are rejec
 
 ## Repository and distribution boundaries
 
-- `src/il_conduttore/` — core contracts and registries; no domain-specific Il-Divino logic.
-- `../Il-Divino/src/ildivino/` — first-principal implementation; its workflows are
-  wrapped by `src/il_conduttore/migration.py` and remain callable unchanged while
-  consumers migrate.
-- `principals/il_divino/` — first principal manifest, ontology and policy; extension code is
-  referenced from the manifest, not patched into the core.
+- `src/il_conduttore/` — core contracts and registries; no principal-specific domain logic.
+- `principals/` — principal manifests, ontologies and policies; extension code is referenced
+  from the manifest, not patched into the core.
+- Principal implementations live in their own repositories; migration adapters in
+  `src/il_conduttore/migration.py` address those repositories' workflows.
 - `docs/` — architecture, threat model, compatibility, baseline and research notes.
 - `shared/` (runtime store) — published releases and improvements only.
 

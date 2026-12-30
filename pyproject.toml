@@ -1,7 +1,7 @@
 [project]
 name = "il-conduttore"
 version = "0.1.0"
-description = "Principal-independent research harness extracted from Il-Divino."
+description = "Principal-independent research harness."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
