@@ -53,6 +53,16 @@ def test_ledger_detects_tampering(store: Store):
         store.verify_ledger("alpha")
 
 
+def test_ledger_cache_refreshes_after_external_append(store: Store):
+    store.append_event("alpha", "registered", {"x": 1}, timestamp="2026-01-01T00:00:00Z")
+    other = Store(store.root)
+    second = other.append_event("alpha", "published", {"x": 2}, timestamp="2026-01-01T00:00:01Z")
+    third = store.append_event("alpha", "verified", {"x": 3}, timestamp="2026-01-01T00:00:02Z")
+    assert third["seq"] == 3
+    assert third["prev"] == second["digest"]
+    assert store.verify_ledger("alpha")
+
+
 def test_path_traversal_is_rejected(store: Store):
     with pytest.raises(ValidationError):
         store.put_record("../escape", "studies", "s1", {"a": 1})

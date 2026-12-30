@@ -121,6 +121,7 @@ class Store:
         self.root = Path(root).expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._ledger_tails: dict[str, tuple[tuple[int, int, int, int], int, str | None]] = {}
 
     # -- paths ---------------------------------------------------------
     def _path(self, *parts: str) -> Path:
@@ -264,6 +265,24 @@ class Store:
                 events.append(event)
         return events
 
+    def _ledger_tail(self, pid: str) -> tuple[int, str | None]:
+        """Return the ledger's last sequence and digest, caching unchanged files."""
+        path = self.ledger_path(pid)
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            self._ledger_tails.pop(pid, None)
+            return 0, None
+        key = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        cached = self._ledger_tails.get(pid)
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2]
+        events = self.read_events(pid)
+        seq = len(events)
+        prev = events[-1]["digest"] if events else None
+        self._ledger_tails[pid] = (key, seq, prev)
+        return seq, prev
+
     def append_event(
         self,
         pid: str,
@@ -279,9 +298,8 @@ class Store:
         self._ensure_principal(pid)
         path = self.ledger_path(pid)
         with self._lock:
-            existing = self.read_events(pid)
-            seq = len(existing) + 1
-            prev = existing[-1]["digest"] if existing else None
+            seq, prev = self._ledger_tail(pid)
+            seq += 1
             body = {
                 "seq": seq,
                 "type": event_type,
@@ -291,10 +309,16 @@ class Store:
                 "prev": prev,
             }
             body["digest"] = digest_object(body)
-            with path.open("a", encoding="utf-8") as handle:
-                handle.write(canonical_json(body) + "\n")
+            with path.open("ab") as handle:
+                handle.write((canonical_json(body) + "\n").encode("utf-8"))
                 handle.flush()
                 os.fsync(handle.fileno())
+            stat = path.stat()
+            self._ledger_tails[pid] = (
+                (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns),
+                seq,
+                body["digest"],
+            )
         return body
 
     def verify_ledger(self, pid: str) -> bool:

@@ -28,3 +28,9 @@ Retrieved 2026-12-30 against commit `dfd4595`.
 |---|---|---|
 | [`synthesis_research.md`](synthesis_research.md) | #155 | R13 — Cross-workstream synthesis and proposed revisions to the shared harness plan |
 | [`adversarial_review_research.md`](adversarial_review_research.md) | #156 | R14 — Adversarial review of the shared research, model-development and training harness |
+
+## Non-functional analyses
+
+| Note | Scope | Summary |
+|---|---|---|
+| [`runtime_performance_research.md`](runtime_performance_research.md) | Runtime performance — Python control plane versus Rust rewrite | Do not rewrite in Rust for performance; fix the O(n²) ledger append and duplicate-detection paths first. |

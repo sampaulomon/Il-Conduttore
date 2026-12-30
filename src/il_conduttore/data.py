@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 from html.parser import HTMLParser
+from itertools import combinations
 from typing import Any
 
 from .core import (
@@ -27,6 +28,7 @@ from .core import (
 SCHEMA_VERSION = "1.0"
 
 SUPPORTED_MODALITIES = ("html", "text", "image", "structured")
+_SEMANTIC_SUBSET_KEY_BUDGET = 2048
 TRAINING_FORMATS = (
     "instruction",
     "explanation",
@@ -921,9 +923,7 @@ def _semantic_vector(tokens: list[str]) -> list[float]:
     return vector
 
 
-def _semantic_similarity(left_tokens: list[str], right_tokens: list[str]) -> float:
-    left = _semantic_vector(left_tokens)
-    right = _semantic_vector(right_tokens)
+def _semantic_similarity(left: list[float], right: list[float]) -> float:
     return sum(a * b for a, b in zip(left, right, strict=True))
 
 
@@ -976,7 +976,6 @@ def fingerprint(modality: str, content: Any) -> dict[str, Any]:
         result["perceptual"] = _ahash(grid) if grid is not None else None
     else:
         result["perceptual"] = _simhash(tokens)
-    result["_tokens"] = tokens
     return result
 
 
@@ -992,10 +991,56 @@ def _pair_similarity(
             perceptual = 0.0
     else:
         perceptual = _hamming_similarity(left["perceptual"], right["perceptual"])
-    semantic = _semantic_similarity(left["_tokens"], right["_tokens"])
+    semantic = _semantic_similarity(left["semantic"], right["semantic"])
     if perceptual >= semantic:
         return perceptual, "perceptual"
     return semantic, "semantic"
+
+
+def _add_bucket_pairs(candidates: set[int], indices: list[int], size: int) -> None:
+    for position, left in enumerate(indices):
+        base = left * size
+        for right in indices[position + 1 :]:
+            candidates.add(base + right)
+
+
+def _perceptual_block_positions(block_count: int) -> list[list[tuple[int, ...]]]:
+    partitions = []
+    for multiplier in (1, 37, 17):
+        ordered = [(bit * multiplier) % 64 for bit in range(64)]
+        blocks = []
+        for block in range(block_count):
+            start = block * 64 // block_count
+            end = (block + 1) * 64 // block_count
+            blocks.append(tuple(ordered[start:end]))
+        partitions.append(blocks)
+    return partitions
+
+
+def _block_value(signature: int, positions: tuple[int, ...]) -> int:
+    value = 0
+    for offset, position in enumerate(positions):
+        if (signature >> position) & 1:
+            value |= 1 << offset
+    return value
+
+
+def _semantic_required_overlap(
+    vector: list[float], threshold: float
+) -> tuple[list[int], int] | None:
+    support = [(index, value) for index, value in enumerate(vector) if value > 0.0]
+    if not support:
+        return None
+    cumulative = 0.0
+    required = len(support)
+    for rank, (_, value) in enumerate(
+        sorted(support, key=lambda pair: pair[1], reverse=True), start=1
+    ):
+        cumulative += value * value
+        if math.sqrt(cumulative) >= threshold - 1e-12:
+            required = rank
+            break
+    return [index for index, _ in support], required
 
 
 def find_near_duplicates(
@@ -1018,25 +1063,120 @@ def find_near_duplicates(
         if "content" not in item:
             raise ValidationError(f"item {identifier} has no content")
         prepared.append((identifier, fingerprint(modality, item["content"])))
+    count = len(prepared)
+    if threshold_value == 0.0:
+        pair_codes: Any = (
+            left * count + right for left in range(count) for right in range(left + 1, count)
+        )
+    else:
+        candidates: set[int] = set()
+        exact_groups: dict[str, list[int]] = {}
+        max_hamming = min(63, max(0, math.floor((1.0 - threshold_value) * 64 + 1e-12)))
+        block_count = max_hamming + 1
+        block_partitions = _perceptual_block_positions(block_count)
+        perceptual_buckets: list[dict[tuple[int, int], list[int]]] = [{} for _ in block_partitions]
+        for index, (_, item) in enumerate(prepared):
+            exact_groups.setdefault(item["exact"], []).append(index)
+            perceptual = item["perceptual"]
+            if perceptual is not None:
+                shared_candidates: set[int] | None = None
+                for partition_index, blocks in enumerate(block_partitions):
+                    bucket_map = perceptual_buckets[partition_index]
+                    hits: set[int] = set()
+                    keys = []
+                    for block_index, positions in enumerate(blocks):
+                        key = (block_index, _block_value(perceptual, positions))
+                        keys.append(key)
+                        bucket = bucket_map.get(key)
+                        if bucket:
+                            hits.update(bucket)
+                    if shared_candidates is None:
+                        shared_candidates = hits
+                    else:
+                        shared_candidates &= hits
+                    for key in keys:
+                        bucket_map.setdefault(key, []).append(index)
+                for other in shared_candidates or ():
+                    candidates.add(other * count + index)
+        for indices in exact_groups.values():
+            _add_bucket_pairs(candidates, indices, count)
+        semantic_info = [
+            _semantic_required_overlap(item["semantic"], threshold_value) for _, item in prepared
+        ]
+        overlap_sizes = sorted({info[1] for info in semantic_info if info is not None})
+        use_subset = []
+        for info in semantic_info:
+            if info is None:
+                use_subset.append(False)
+                continue
+            dims, required = info
+            keys = sum(
+                math.comb(len(dims), size)
+                for size in overlap_sizes
+                if required <= size <= len(dims)
+            )
+            use_subset.append(keys <= _SEMANTIC_SUBSET_KEY_BUDGET)
+        dim_frequency: dict[int, int] = {}
+        for info in semantic_info:
+            if info is not None:
+                for dim in info[0]:
+                    dim_frequency[dim] = dim_frequency.get(dim, 0) + 1
+        subset_buckets: dict[tuple[int, tuple[int, ...]], list[int]] = {}
+        prefix_postings: dict[int, list[int]] = {}
+        prefixes: list[list[int] | None] = []
+        for index, info in enumerate(semantic_info):
+            if info is None:
+                prefixes.append(None)
+                continue
+            dims, required = info
+            if use_subset[index]:
+                for size in overlap_sizes:
+                    if size < required or size > len(dims):
+                        continue
+                    for combination in combinations(dims, size):
+                        key = (size, combination)
+                        bucket = subset_buckets.setdefault(key, [])
+                        for other in bucket:
+                            candidates.add(other * count + index)
+                        bucket.append(index)
+            ordered = sorted(dims, key=lambda dim: (dim_frequency[dim], dim))
+            prefix = ordered[: len(dims) - required + 1]
+            prefixes.append(prefix)
+            for dim in prefix:
+                prefix_postings.setdefault(dim, []).append(index)
+        for index, info in enumerate(semantic_info):
+            if info is None or use_subset[index]:
+                continue
+            for dim in prefixes[index] or []:
+                for other in prefix_postings.get(dim, ()):
+                    if other == index:
+                        continue
+                    if other < index:
+                        candidates.add(other * count + index)
+                    else:
+                        candidates.add(index * count + other)
+        pair_codes = sorted(candidates)
     matches = []
-    for index, (left_id, left) in enumerate(prepared):
-        for right_id, right in prepared[index + 1 :]:
-            score, method = _pair_similarity(modality, left, right)
-            if score >= threshold_value:
-                matches.append(
-                    {
-                        "left": left_id,
-                        "right": right_id,
-                        "score": round(score, 6),
-                        "method": method,
-                        "threshold": threshold_value,
-                        "inspectable": {
-                            "left_exact": left["exact"],
-                            "right_exact": right["exact"],
-                            "modality": modality,
-                        },
-                    }
-                )
+    for code in pair_codes:
+        index, right_index = divmod(code, count)
+        left_id, left = prepared[index]
+        right_id, right = prepared[right_index]
+        score, method = _pair_similarity(modality, left, right)
+        if score >= threshold_value:
+            matches.append(
+                {
+                    "left": left_id,
+                    "right": right_id,
+                    "score": round(score, 6),
+                    "method": method,
+                    "threshold": threshold_value,
+                    "inspectable": {
+                        "left_exact": left["exact"],
+                        "right_exact": right["exact"],
+                        "modality": modality,
+                    },
+                }
+            )
     return matches
 
 
