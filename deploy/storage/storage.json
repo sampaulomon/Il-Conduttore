@@ -1,0 +1,13 @@
+{
+  "artifact_storage": {
+    "backend": "REPLACE_WITH_APPROVED_BACKEND",
+    "immutable": true,
+    "retention_days": 365
+  },
+  "schema_version": "1.0",
+  "task_storage": {
+    "backend": "REPLACE_WITH_APPROVED_BACKEND",
+    "durable": true,
+    "retention_days": 90
+  }
+}

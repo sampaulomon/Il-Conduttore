@@ -1,0 +1,15 @@
+{
+  "_comment": "EXAMPLE ONLY: digests must be the exact approved component digests.",
+  "approval_ref": "REPLACE_WITH_APPROVAL_REF",
+  "approved_by": "REPLACE_WITH_APPROVER",
+  "config_digest": "sha256:776202cb9fdc3914b95dab8a3596f8810b887bed6e570c610bd42013ce04074b",
+  "harness_version": "0.1.0",
+  "image_digest": "sha256:7ba451133c403e85ee98073f28fd640bc9aa5000f0d6fce0f0b06ff7ac4cd9c5",
+  "immutable": true,
+  "model_id": "example-model",
+  "model_revision": "1.0.0",
+  "prompt_template_digest": "sha256:e9cb210ce12ba55f8da987d569d4a3d17c92822ff9294a1c620693188b170a10",
+  "release_id": "example-release-1",
+  "schema_version": "1.0",
+  "tokenizer_digest": "sha256:874dac7382ed79546fcc28af77dd68cb67f40cffeea7a51daeae4cdcf59d185e"
+}

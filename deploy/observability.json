@@ -1,0 +1,19 @@
+{
+  "alerts": {
+    "error_rate_threshold": 0.05,
+    "p95_latency_seconds": 30,
+    "page_recipients": "on-call"
+  },
+  "logs": {
+    "format": "json",
+    "include_secrets": false,
+    "level": "info"
+  },
+  "metrics": {
+    "cost": "il_conduttore_inference_cost_usd",
+    "latency": "il_conduttore_request_latency_seconds",
+    "security_events": "il_conduttore_security_events_total",
+    "task_failures": "il_conduttore_tasks_failed_total"
+  },
+  "retention_days": 30
+}

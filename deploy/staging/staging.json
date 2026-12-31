@@ -1,0 +1,17 @@
+{
+  "compute": "blocked-pending-H12",
+  "credentials": {
+    "production_access": false,
+    "scoped": true
+  },
+  "data": {
+    "seed_data_only": true,
+    "separate_from_production": true
+  },
+  "environment": "staging",
+  "network": {
+    "ingress": "staging-only",
+    "isolated": true
+  },
+  "schema_version": "1.0"
+}

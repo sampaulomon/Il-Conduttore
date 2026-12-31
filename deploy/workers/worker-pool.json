@@ -1,0 +1,9 @@
+{
+  "backpressure": {
+    "max_pending": 64,
+    "reject_when_full": true
+  },
+  "max_workers": 4,
+  "queue": "tasks",
+  "schema_version": "1.0"
+}

@@ -1,0 +1,8 @@
+{
+  "approval": "provisional-defaults",
+  "max_concurrent_requests": 16,
+  "max_requests_per_minute": 120,
+  "max_tokens_per_request": 4096,
+  "queue_depth": 32,
+  "request_timeout_seconds": 120.0
+}

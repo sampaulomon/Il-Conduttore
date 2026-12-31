@@ -1,0 +1,22 @@
+{
+  "_comment": "EXAMPLE ONLY: replace every digest/id with qualified values before use; validator rejects mismatches against qualification conditions.",
+  "model_id": "example-model",
+  "model_revision": "1.0.0",
+  "prompt_template": {
+    "digest": "sha256:e9cb210ce12ba55f8da987d569d4a3d17c92822ff9294a1c620693188b170a10",
+    "name": "example-prompt",
+    "version": "1.0.0"
+  },
+  "sampling": {
+    "max_tokens": 1024,
+    "temperature": 0.7,
+    "top_p": 0.9
+  },
+  "schema_version": "1.0",
+  "timeout_seconds": 120.0,
+  "tokenizer": {
+    "digest": "sha256:874dac7382ed79546fcc28af77dd68cb67f40cffeea7a51daeae4cdcf59d185e",
+    "kind": "example-tokenizer",
+    "revision": "1.0.0"
+  }
+}

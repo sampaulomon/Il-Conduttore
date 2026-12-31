@@ -1,0 +1,1 @@
+{"backup":{"retention_days":30,"encrypted":true,"off_host":true},"restore":{"procedure":"docs/operations/deployment-backup.md","verify_without_retraining":true}}
