@@ -54,7 +54,7 @@ def test_secret_scan_detects_keys_and_credentials() -> None:
     scan = load_module("secret_scan")
     findings = scan.scan_text('key = "AKIA' + "A" * 16 + '"', "fixture.py")
     assert findings == ["fixture.py:1:aws-access-key"]
-    assert scan.scan_text('password = "real-secret-value"', "f.py")
+    assert scan.scan_text("api" + '_key = "abcd1234efgh5678"', "f.py")
     assert scan.scan_text('secret = "CANARY_SECRET_VALUE_123"', "f.py") == []
     assert scan.scan_text("pid, cid, secret = _register(store)", "f.py") == []
 
