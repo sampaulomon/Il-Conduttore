@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import re
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
+from pathlib import Path
 from typing import Any, NoReturn
 
 from .core import (
@@ -39,7 +41,38 @@ from .core import (
 
 HARNESS_CONTRACT_VERSION = "1"
 MANIFEST_SCHEMA_VERSION = 1
-
+SUPPORTED_HARNESS_CONTRACT_VERSIONS = frozenset({HARNESS_CONTRACT_VERSION})
+SUPPORTED_MANIFEST_SCHEMA_VERSIONS = frozenset({MANIFEST_SCHEMA_VERSION})
+MANIFEST_REQUIRED_FIELDS = (
+    "schema_version",
+    "identity",
+    "harness_compatibility",
+    "modalities",
+    "capabilities",
+    "policies",
+    "data_domains",
+    "execution_scope",
+)
+MANIFEST_OPTIONAL_FIELDS = (
+    "programmes",
+    "extensions",
+    "resources",
+    "operations",
+    "completion",
+    "domain",
+)
+OPERATION_BUDGET_KEYS = frozenset(
+    {"max_attempts", "max_runtime_s", "max_tokens", "max_cost", "max_bytes"}
+)
+COMPLETION_CONDITION_KINDS = frozenset(
+    {
+        "operation_completed",
+        "output_available",
+        "record_present",
+        "verification_passed",
+        "description",
+    }
+)
 SUPPORTED_MODALITIES = frozenset({"text", "image", "html", "audio", "video", "tabular"})
 TRUST_LEVELS = frozenset({"public", "principal", "protected"})
 DISCLOSURE_LEVELS = frozenset({"public", "principal_only", "purpose_bound"})
@@ -120,6 +153,7 @@ RESOURCE_KINDS = frozenset(
         "worker",
     }
 )
+RESOURCE_CONTRACT_KINDS = RESOURCE_KINDS - {"all"}
 DERIVATIVE_DISPOSITIONS = frozenset({"quarantine", "retain_history", "export_recall"})
 
 DEFAULT_PROTECTED_KINDS = frozenset({"evaluations"})
@@ -160,6 +194,10 @@ class PrincipalAccessDenied(AccessDenied):
         super().__init__("access denied")
         self.reason = reason
         self.correlation_id = correlation_id
+
+
+class UnsupportedVersionError(ValidationError):
+    """A manifest requires a schema or harness contract version this runtime does not support."""
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +274,248 @@ def _validate_declarative(value: Any, path: str, *, banned: frozenset[str]) -> N
         _fail(path, f"unsupported declarative value type {type(value).__name__}")
 
 
+def _validate_budget(budget: Any, path: str) -> dict[str, Any]:
+    if not isinstance(budget, dict) or not budget:
+        _fail(path, "expected a non-empty object")
+    unknown = set(budget) - OPERATION_BUDGET_KEYS
+    if unknown:
+        _fail(path, f"unknown budget fields: {sorted(unknown)}")
+    parsed: dict[str, Any] = {}
+    for key, value in budget.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            _fail(f"{path}.{key}", "expected a positive number")
+        if not math.isfinite(value) or value <= 0:
+            _fail(f"{path}.{key}", "expected a positive finite number")
+        if key == "max_attempts" and (not isinstance(value, int) or value < 1):
+            _fail(f"{path}.{key}", "expected a positive integer")
+        parsed[key] = value
+    return parsed
+
+
+def _validate_resources(
+    resources: Any,
+    capability_purposes: Mapping[str, set[str]],
+    data_domain_ids: set[str],
+    *,
+    path: str = "resources",
+) -> dict[str, dict[str, Any]]:
+    if not isinstance(resources, list) or not resources:
+        _fail(path, "expected a non-empty list")
+    allowed = {"id", "description", "kind", "capabilities", "purposes", "data_domains", "actions"}
+    parsed: dict[str, dict[str, Any]] = {}
+    for index, resource in enumerate(resources):
+        item_path = f"{path}[{index}]"
+        if not isinstance(resource, dict):
+            _fail(item_path, "expected an object")
+        unknown = set(resource) - allowed
+        if unknown:
+            _fail(item_path, f"unknown fields: {sorted(unknown)}")
+        for required in (
+            "id",
+            "description",
+            "kind",
+            "capabilities",
+            "purposes",
+            "data_domains",
+            "actions",
+        ):
+            if required not in resource:
+                _fail(item_path, f"missing required field {required!r}")
+        rid = check_id(resource["id"], f"{item_path}.id")
+        if rid in parsed:
+            _fail(f"{item_path}.id", f"duplicate resource id {rid!r}")
+        if not isinstance(resource["description"], str) or not resource["description"].strip():
+            _fail(f"{item_path}.description", "expected a non-empty string")
+        kind = resource["kind"]
+        if kind not in RESOURCE_CONTRACT_KINDS:
+            _fail(f"{item_path}.kind", f"unsupported resource kind {kind!r}")
+        caps = _check_str_list(resource["capabilities"], f"{item_path}.capabilities")
+        for capability_id in caps:
+            if capability_id not in capability_purposes:
+                _fail(f"{item_path}.capabilities", f"unknown capability {capability_id!r}")
+        purposes = _check_str_list(resource["purposes"], f"{item_path}.purposes", allowed=PURPOSES)
+        for purpose in purposes:
+            if not any(purpose in capability_purposes[capability_id] for capability_id in caps):
+                _fail(
+                    f"{item_path}.purposes",
+                    f"purpose {purpose!r} is not allowed by the resource capabilities",
+                )
+        domains = _check_str_list(resource["data_domains"], f"{item_path}.data_domains")
+        unknown_domains = set(domains) - data_domain_ids
+        if unknown_domains:
+            _fail(
+                f"{item_path}.data_domains",
+                f"data domains {sorted(unknown_domains)} are not declared by the principal",
+            )
+        actions = _check_str_list(resource["actions"], f"{item_path}.actions", allowed=ACTIONS)
+        parsed[rid] = {
+            "id": rid,
+            "description": resource["description"],
+            "kind": kind,
+            "capabilities": caps,
+            "purposes": purposes,
+            "data_domains": domains,
+            "actions": actions,
+        }
+    return parsed
+
+
+def _validate_operations(
+    operations: Any,
+    resources: Mapping[str, Mapping[str, Any]],
+    capability_purposes: Mapping[str, set[str]],
+    *,
+    path: str = "operations",
+) -> dict[str, dict[str, Any]]:
+    if not isinstance(operations, list) or not operations:
+        _fail(path, "expected a non-empty list")
+    allowed = {
+        "id",
+        "description",
+        "capability",
+        "action",
+        "resource",
+        "purpose",
+        "budget",
+        "requires",
+    }
+    parsed: dict[str, dict[str, Any]] = {}
+    pending_requires: dict[str, list[str]] = {}
+    for index, operation in enumerate(operations):
+        item_path = f"{path}[{index}]"
+        if not isinstance(operation, dict):
+            _fail(item_path, "expected an object")
+        unknown = set(operation) - allowed
+        if unknown:
+            _fail(item_path, f"unknown fields: {sorted(unknown)}")
+        for required in (
+            "id",
+            "description",
+            "capability",
+            "action",
+            "resource",
+            "purpose",
+            "budget",
+        ):
+            if required not in operation:
+                _fail(item_path, f"missing required field {required!r}")
+        oid = check_id(operation["id"], f"{item_path}.id")
+        if oid in parsed:
+            _fail(f"{item_path}.id", f"duplicate operation id {oid!r}")
+        if not isinstance(operation["description"], str) or not operation["description"].strip():
+            _fail(f"{item_path}.description", "expected a non-empty string")
+        capability_id = check_id(operation["capability"], f"{item_path}.capability")
+        if capability_id not in capability_purposes:
+            _fail(f"{item_path}.capability", f"unknown capability {capability_id!r}")
+        rid = check_id(operation["resource"], f"{item_path}.resource")
+        if rid not in resources:
+            _fail(f"{item_path}.resource", f"unknown resource {rid!r}")
+        resource = resources[rid]
+        action = operation["action"]
+        if action not in ACTIONS:
+            _fail(f"{item_path}.action", f"unsupported action {action!r}")
+        if action not in resource["actions"]:
+            _fail(f"{item_path}.action", f"resource {rid!r} does not allow action {action!r}")
+        purpose = operation["purpose"]
+        if purpose not in PURPOSES:
+            _fail(f"{item_path}.purpose", f"unsupported purpose {purpose!r}")
+        if purpose not in capability_purposes[capability_id]:
+            _fail(f"{item_path}.purpose", f"capability does not allow purpose {purpose!r}")
+        if purpose not in resource["purposes"]:
+            _fail(f"{item_path}.purpose", f"resource {rid!r} does not allow purpose {purpose!r}")
+        if capability_id not in resource["capabilities"]:
+            _fail(
+                f"{item_path}.capability",
+                f"resource {rid!r} is not declared for capability {capability_id!r}",
+            )
+        budget = _validate_budget(operation["budget"], f"{item_path}.budget")
+        requires_raw = operation.get("requires", [])
+        if not isinstance(requires_raw, list):
+            _fail(f"{item_path}.requires", "expected a list")
+        requires = []
+        for required_index, dependency in enumerate(requires_raw):
+            dep = check_id(dependency, f"{item_path}.requires[{required_index}]")
+            if dep == oid:
+                _fail(f"{item_path}.requires", "operation cannot require itself")
+            if dep in requires:
+                _fail(f"{item_path}.requires", f"duplicate required operation {dep!r}")
+            requires.append(dep)
+        pending_requires[oid] = requires
+        parsed[oid] = {
+            "id": oid,
+            "description": operation["description"],
+            "capability": capability_id,
+            "action": action,
+            "resource": rid,
+            "purpose": purpose,
+            "budget": budget,
+            "requires": requires,
+        }
+    for oid, requires in pending_requires.items():
+        for dependency in requires:
+            if dependency not in parsed:
+                _fail(f"{path}.{oid}.requires", f"unknown operation {dependency!r}")
+    return parsed
+
+
+def _validate_completion(
+    completion: Any,
+    operations: Mapping[str, Mapping[str, Any]],
+    *,
+    path: str = "completion",
+) -> dict[str, Any]:
+    if not isinstance(completion, dict):
+        _fail(path, "expected an object")
+    allowed = {"conditions", "require_all"}
+    unknown = set(completion) - allowed
+    if unknown:
+        _fail(path, f"unknown fields: {sorted(unknown)}")
+    conditions_raw = completion.get("conditions")
+    if not isinstance(conditions_raw, list) or not conditions_raw:
+        _fail(f"{path}.conditions", "expected a non-empty list")
+    require_all = completion.get("require_all", True)
+    if not isinstance(require_all, bool):
+        _fail(f"{path}.require_all", "expected a boolean")
+    condition_allowed = {"id", "kind", "description", "operation", "record_kind"}
+    conditions = []
+    seen: set[str] = set()
+    for index, condition in enumerate(conditions_raw):
+        item_path = f"{path}.conditions[{index}]"
+        if not isinstance(condition, dict):
+            _fail(item_path, "expected an object")
+        unknown_condition = set(condition) - condition_allowed
+        if unknown_condition:
+            _fail(item_path, f"unknown fields: {sorted(unknown_condition)}")
+        for required in ("id", "kind", "description"):
+            if required not in condition:
+                _fail(item_path, f"missing required field {required!r}")
+        cid = check_id(condition["id"], f"{item_path}.id")
+        if cid in seen:
+            _fail(f"{item_path}.id", f"duplicate completion condition id {cid!r}")
+        seen.add(cid)
+        kind = condition["kind"]
+        if kind not in COMPLETION_CONDITION_KINDS:
+            _fail(f"{item_path}.kind", f"unsupported completion condition kind {kind!r}")
+        if not isinstance(condition["description"], str) or not condition["description"].strip():
+            _fail(f"{item_path}.description", "expected a non-empty string")
+        operation_id = condition.get("operation")
+        if kind in {"operation_completed", "output_available"} and operation_id is None:
+            _fail(f"{item_path}.operation", f"condition kind {kind!r} requires an operation")
+        if operation_id is not None:
+            oid = check_id(operation_id, f"{item_path}.operation")
+            if oid not in operations:
+                _fail(f"{item_path}.operation", f"unknown operation {oid!r}")
+        record_kind = condition.get("record_kind")
+        if kind == "record_present" and record_kind is None:
+            _fail(
+                f"{item_path}.record_kind", "condition kind 'record_present' requires record_kind"
+            )
+        if record_kind is not None:
+            check_id(record_kind, f"{item_path}.record_kind")
+        conditions.append(dict(condition))
+    return {"conditions": conditions, "require_all": require_all}
+
+
 def _validate_extension_descriptor(ext: Any, path: str) -> dict[str, Any]:
     if not isinstance(ext, dict):
         _fail(path, "expected an object")
@@ -295,15 +575,24 @@ def _validate_manifest(
         "execution_scope",
         "extensions",
         "domain",
+        "resources",
+        "operations",
+        "completion",
     }
     unknown = set(manifest) - allowed_top
     if unknown:
         _fail("manifest", f"unknown top-level fields: {sorted(unknown)}")
 
-    if manifest.get("schema_version") != MANIFEST_SCHEMA_VERSION:
+    schema_version = manifest.get("schema_version")
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
         _fail(
             "schema_version",
-            f"expected {MANIFEST_SCHEMA_VERSION!r} (got {manifest.get('schema_version')!r})",
+            f"expected integer {MANIFEST_SCHEMA_VERSION!r} (got {schema_version!r})",
+        )
+    if schema_version not in SUPPORTED_MANIFEST_SCHEMA_VERSIONS:
+        raise UnsupportedVersionError(
+            f"manifest schema_version: unsupported version {schema_version!r}; "
+            f"supported: {sorted(SUPPORTED_MANIFEST_SCHEMA_VERSIONS)}"
         )
 
     identity = manifest.get("identity")
@@ -335,11 +624,11 @@ def _validate_manifest(
     versions = _check_str_list(
         compat.get("contract_versions"), "harness_compatibility.contract_versions"
     )
-    if HARNESS_CONTRACT_VERSION not in versions:
-        _fail(
-            "harness_compatibility.contract_versions",
-            f"principal does not support harness contract {HARNESS_CONTRACT_VERSION!r}; "
-            f"declared {versions!r}",
+    if not any(version in SUPPORTED_HARNESS_CONTRACT_VERSIONS for version in versions):
+        supported = ", ".join(repr(v) for v in sorted(SUPPORTED_HARNESS_CONTRACT_VERSIONS))
+        raise UnsupportedVersionError(
+            f"harness_compatibility.contract_versions: unsupported harness contract versions "
+            f"{versions!r}; requires a supported harness contract {supported}"
         )
 
     modalities = _check_str_list(
@@ -364,6 +653,7 @@ def _validate_manifest(
         _fail("capabilities", "expected a non-empty list")
     capabilities = []
     capability_ids: set[str] = set()
+    capability_purposes: dict[str, set[str]] = {}
     cap_allowed = {
         "id",
         "description",
@@ -388,7 +678,8 @@ def _validate_manifest(
         capability_ids.add(cid)
         if not isinstance(cap["description"], str) or not cap["description"].strip():
             _fail(f"{path}.description", "expected a non-empty string")
-        _check_str_list(cap["purposes"], f"{path}.purposes", allowed=PURPOSES)
+        cap_purposes = _check_str_list(cap["purposes"], f"{path}.purposes", allowed=PURPOSES)
+        capability_purposes[cid] = set(cap_purposes)
         cap_modalities = _check_str_list(
             cap["modalities"], f"{path}.modalities", allowed=SUPPORTED_MODALITIES
         )
@@ -472,6 +763,21 @@ def _validate_manifest(
         if "description" in programme and not isinstance(programme["description"], str):
             _fail(f"{path}.description", "expected a string")
         programmes.append(dict(programme))
+
+    resources = (
+        _validate_resources(manifest["resources"], capability_purposes, domain_ids)
+        if "resources" in manifest
+        else {}
+    )
+    operations = (
+        _validate_operations(manifest["operations"], resources, capability_purposes)
+        if "operations" in manifest
+        else {}
+    )
+    if "operations" in manifest and "resources" not in manifest:
+        _fail("resources", "operations require declared resources")
+    if "completion" in manifest:
+        _validate_completion(manifest["completion"], operations)
 
     scope = manifest.get("execution_scope")
     if not isinstance(scope, dict):
@@ -560,6 +866,85 @@ def validate_manifest(
 ) -> dict[str, Any]:
     """Validate a principal manifest with actionable diagnostics; return a JSON copy."""
     return _validate_manifest(manifest, expected_principal=expected_principal)
+
+
+def manifest_requirements(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """Formalise declared manifest fields and runtime compatibility requirements."""
+    validated = validate_manifest(manifest)
+    completion = validated.get("completion", {})
+    return {
+        "schema_version": validated["schema_version"],
+        "harness_contract_versions": list(validated["harness_compatibility"]["contract_versions"]),
+        "supported_schema_versions": sorted(SUPPORTED_MANIFEST_SCHEMA_VERSIONS),
+        "supported_harness_contract_versions": sorted(SUPPORTED_HARNESS_CONTRACT_VERSIONS),
+        "required_fields": list(MANIFEST_REQUIRED_FIELDS),
+        "optional_fields": list(MANIFEST_OPTIONAL_FIELDS),
+        "capability_ids": sorted(capability["id"] for capability in validated["capabilities"]),
+        "resource_ids": sorted(resource["id"] for resource in validated.get("resources", [])),
+        "operation_ids": sorted(operation["id"] for operation in validated.get("operations", [])),
+        "completion_condition_ids": sorted(
+            condition["id"] for condition in completion.get("conditions", [])
+        ),
+        "extension_ids": sorted(extension["id"] for extension in validated.get("extensions", [])),
+        "policy_versions": {key: validated["policies"][key]["version"] for key in POLICY_KEYS},
+        "modalities": list(validated["modalities"]),
+        "data_domains": list(validated["data_domains"]),
+        "execution_scope": dict(validated["execution_scope"]),
+    }
+
+
+def supported_contract_matrix() -> dict[str, Any]:
+    """Return the runtime-supported principal contract matrix."""
+    return {
+        "harness_contract_versions": sorted(SUPPORTED_HARNESS_CONTRACT_VERSIONS),
+        "manifest_schema_versions": sorted(SUPPORTED_MANIFEST_SCHEMA_VERSIONS),
+        "required_fields": list(MANIFEST_REQUIRED_FIELDS),
+        "optional_fields": list(MANIFEST_OPTIONAL_FIELDS),
+        "modalities": sorted(SUPPORTED_MODALITIES),
+        "purposes": sorted(PURPOSES),
+        "trust_levels": sorted(TRUST_LEVELS),
+        "disclosure_levels": sorted(DISCLOSURE_LEVELS),
+        "resource_kinds": sorted(RESOURCE_CONTRACT_KINDS),
+        "actions": sorted(ACTIONS),
+        "operation_budget_keys": sorted(OPERATION_BUDGET_KEYS),
+        "completion_condition_kinds": sorted(COMPLETION_CONDITION_KINDS),
+        "extension_kinds": sorted(EXTENSION_KINDS),
+        "supported_executors": sorted(SUPPORTED_EXECUTORS),
+    }
+
+
+def inventory_principal_contracts(manifests: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Inventory active principal manifests and their contract requirements."""
+    entries = []
+    for manifest in manifests:
+        validated = validate_manifest(manifest)
+        requirements = manifest_requirements(validated)
+        entries.append(
+            {
+                "principal": validated["identity"]["id"],
+                "identity_version": validated["identity"]["version"],
+                "schema_version": validated["schema_version"],
+                "harness_contract_versions": requirements["harness_contract_versions"],
+                "policy_versions": requirements["policy_versions"],
+                "capability_ids": requirements["capability_ids"],
+                "resource_ids": requirements["resource_ids"],
+                "operation_ids": requirements["operation_ids"],
+                "completion_condition_ids": requirements["completion_condition_ids"],
+                "extension_ids": requirements["extension_ids"],
+                "manifest_digest": digest_object(validated),
+            }
+        )
+    return sorted(entries, key=lambda entry: entry["principal"])
+
+
+def load_manifest_inventory(paths: Iterable[str | Path]) -> list[dict[str, Any]]:
+    """Load principal manifest files from disk and return their contract inventory."""
+    loaded = []
+    for raw_path in paths:
+        path = Path(raw_path)
+        with path.open(encoding="utf-8") as handle:
+            loaded.append(validate_manifest(json.load(handle)))
+    return inventory_principal_contracts(loaded)
 
 
 def _validate_execution_extension(ext: Any, path: str) -> dict[str, Any]:
@@ -872,6 +1257,19 @@ class PrincipalBroker:
         timestamp: str,
     ) -> AuthContext:
         if isinstance(session, AuthContext) and session._issuer is self._issuer:
+            try:
+                load_principal(self.store, session.principal)
+            except (ValidationError, NotFound):
+                self._deny(
+                    actor=session.actor,
+                    effective_principal=session.principal,
+                    action=action,
+                    purpose=purpose,
+                    reason="manifest_incompatible",
+                    target_principal=session.principal,
+                    resource_kind=resource_kind,
+                    timestamp=timestamp,
+                )
             return session
         self._deny(
             actor="anonymous",
@@ -957,6 +1355,19 @@ class PrincipalBroker:
                 reason="authentication_failed",
                 target_principal=principal_id if valid_ids else None,
                 resource_kind=_CREDENTIAL_KIND,
+                timestamp=timestamp,
+            )
+        try:
+            load_principal(self.store, principal_id)
+        except (ValidationError, NotFound):
+            self._deny(
+                actor=principal_id,
+                effective_principal=principal_id,
+                action="authenticate",
+                purpose=None,
+                reason="manifest_incompatible",
+                target_principal=principal_id,
+                resource_kind="principals",
                 timestamp=timestamp,
             )
         return AuthContext(
@@ -2314,6 +2725,9 @@ def build_manifest(
     execution_scope: Mapping[str, Any] | None = None,
     extensions: Iterable[Mapping[str, Any]] | None = None,
     domain: Mapping[str, Any] | None = None,
+    resources: Iterable[Mapping[str, Any]] | None = None,
+    operations: Iterable[Mapping[str, Any]] | None = None,
+    completion: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build and validate a principal manifest with sane defaults."""
     pid = check_id(principal_id, "principal id")
@@ -2354,7 +2768,215 @@ def build_manifest(
         manifest["extensions"] = [dict(item) for item in extensions]
     if domain is not None:
         manifest["domain"] = dict(domain)
+    if resources is not None:
+        manifest["resources"] = [dict(item) for item in resources]
+    if operations is not None:
+        manifest["operations"] = [dict(item) for item in operations]
+    if completion is not None:
+        manifest["completion"] = {
+            "conditions": [dict(item) for item in completion.get("conditions", [])],
+            "require_all": completion.get("require_all", True),
+        }
     return validate_manifest(manifest)
+
+
+def web_interface_manifest_draft() -> dict[str, Any]:
+    """Return the declarative web-interface principal proposal pending human approval."""
+    return build_manifest(
+        "web_interface",
+        name="Web Interface",
+        version="0.1.0",
+        description=(
+            "Proposed web-interface principal. Requests operate only through declared "
+            "capabilities, resources, operation budgets and completion conditions."
+        ),
+        modalities=["text", "html"],
+        data_domains=["web_requests"],
+        capabilities=[
+            {
+                "id": "web-submission",
+                "description": "Submit bounded research requests from the web interface.",
+                "purposes": ["research"],
+                "modalities": ["text", "html"],
+                "trust": "principal",
+                "disclosure": "principal_only",
+            },
+            {
+                "id": "web-retrieval",
+                "description": "Read request status and completed responses.",
+                "purposes": ["research", "retrieval"],
+                "modalities": ["text", "html"],
+                "trust": "principal",
+                "disclosure": "principal_only",
+            },
+        ],
+        policies={
+            key: {"version": "0.1.0", "reference": "docs/COMPATIBILITY.md"} for key in POLICY_KEYS
+        },
+        resources=[
+            {
+                "id": "web-requests",
+                "description": "Submitted request metadata and lifecycle state.",
+                "kind": "records",
+                "capabilities": ["web-submission", "web-retrieval"],
+                "purposes": ["research", "retrieval"],
+                "data_domains": ["web_requests"],
+                "actions": ["write", "read", "list"],
+            },
+            {
+                "id": "web-outputs",
+                "description": "Completed responses available to the requesting session.",
+                "kind": "records",
+                "capabilities": ["web-retrieval"],
+                "purposes": ["research", "retrieval"],
+                "data_domains": ["web_requests"],
+                "actions": ["read", "list"],
+            },
+        ],
+        operations=[
+            {
+                "id": "submit-request",
+                "description": "Validate and persist one research request.",
+                "capability": "web-submission",
+                "action": "write",
+                "resource": "web-requests",
+                "purpose": "research",
+                "budget": {"max_attempts": 3, "max_runtime_s": 30, "max_bytes": 65536},
+            },
+            {
+                "id": "read-request",
+                "description": "Read the lifecycle state of a request.",
+                "capability": "web-retrieval",
+                "action": "read",
+                "resource": "web-requests",
+                "purpose": "retrieval",
+                "budget": {"max_attempts": 10, "max_runtime_s": 5},
+            },
+            {
+                "id": "list-requests",
+                "description": "List requests visible to the session.",
+                "capability": "web-retrieval",
+                "action": "list",
+                "resource": "web-requests",
+                "purpose": "retrieval",
+                "budget": {"max_attempts": 5, "max_runtime_s": 5},
+            },
+            {
+                "id": "read-response",
+                "description": "Read a completed response for a request.",
+                "capability": "web-retrieval",
+                "action": "read",
+                "resource": "web-outputs",
+                "purpose": "research",
+                "budget": {"max_attempts": 10, "max_runtime_s": 10, "max_bytes": 1048576},
+                "requires": ["submit-request"],
+            },
+        ],
+        completion={
+            "require_all": True,
+            "conditions": [
+                {
+                    "id": "request-recorded",
+                    "kind": "operation_completed",
+                    "operation": "submit-request",
+                    "description": "The research request was validated and persisted.",
+                },
+                {
+                    "id": "response-available",
+                    "kind": "output_available",
+                    "operation": "read-response",
+                    "description": "The requested response is available for delivery.",
+                },
+                {
+                    "id": "completion-verified",
+                    "kind": "verification_passed",
+                    "description": "The harness recorded successful completion evidence.",
+                },
+            ],
+        },
+    )
+
+
+def non_design_principal_manifest() -> dict[str, Any]:
+    """Return a qualified independent-domain manifest that needs no core runtime changes."""
+    return build_manifest(
+        "independent_archive",
+        name="Independent Archive",
+        version="1.0.0",
+        description="Independent records domain used to qualify the generic principal contract.",
+        modalities=["text", "tabular"],
+        data_domains=["public_records"],
+        capabilities=[
+            {
+                "id": "archive-ingestion",
+                "description": "Ingest cited public records.",
+                "purposes": ["research"],
+                "modalities": ["text", "tabular"],
+                "trust": "principal",
+                "disclosure": "purpose_bound",
+            },
+            {
+                "id": "archive-retrieval",
+                "description": "Retrieve ingested records for research.",
+                "purposes": ["research", "retrieval"],
+                "modalities": ["text", "tabular"],
+                "trust": "principal",
+                "disclosure": "purpose_bound",
+            },
+        ],
+        policies={
+            key: {"version": "1.0.0", "reference": "docs/COMPATIBILITY.md"} for key in POLICY_KEYS
+        },
+        execution_scope={
+            "allowed_executors": ["broker"],
+            "network": False,
+            "disclosure": "purpose_bound",
+            "authority_executor": "broker",
+        },
+        resources=[
+            {
+                "id": "archive-records",
+                "description": "Cited records in the independent archive.",
+                "kind": "records",
+                "capabilities": ["archive-ingestion", "archive-retrieval"],
+                "purposes": ["research", "retrieval"],
+                "data_domains": ["public_records"],
+                "actions": ["write", "read", "list"],
+            }
+        ],
+        operations=[
+            {
+                "id": "ingest-record",
+                "description": "Persist one cited record.",
+                "capability": "archive-ingestion",
+                "action": "write",
+                "resource": "archive-records",
+                "purpose": "research",
+                "budget": {"max_attempts": 3, "max_runtime_s": 10},
+            },
+            {
+                "id": "read-record",
+                "description": "Read one cited record.",
+                "capability": "archive-retrieval",
+                "action": "read",
+                "resource": "archive-records",
+                "purpose": "retrieval",
+                "budget": {"max_attempts": 5, "max_runtime_s": 5},
+                "requires": ["ingest-record"],
+            },
+        ],
+        completion={
+            "require_all": True,
+            "conditions": [
+                {
+                    "id": "record-persisted",
+                    "kind": "record_present",
+                    "record_kind": "research_record",
+                    "description": "The cited record is present in principal-scoped storage.",
+                }
+            ],
+        },
+    )
 
 
 def _default_schemas(manifest: Mapping[str, Any]) -> list[dict[str, Any]]:

@@ -49,6 +49,35 @@ STAGES: tuple[str, ...] = (
 ADAPTER_NAME = "ildivino-cli"
 ADAPTER_VERSION = "1.0.0"
 
+#: Adapter versions whose invocation semantics are supported.  Historical
+#: manifests are interpreted through the semantics registered for their
+#: exact adapter version; unknown versions and legacy invocation paths fail.
+SUPPORTED_ADAPTER_VERSIONS: dict[str, frozenset[str]] = {
+    ADAPTER_NAME: frozenset({ADAPTER_VERSION}),
+}
+SUPPORTED_STAGE_SPEC_VERSIONS = frozenset({SCHEMA_VERSION})
+UNSUPPORTED_LEGACY_PATHS: tuple[str, ...] = (
+    "python -m ildivino",
+    "python -m ildivino.<stage>",
+    "ildivino <stage> (without uv run)",
+    "src/ildivino/<stage>.py",
+)
+MIGRATION_AUTHORITY_FIELDS = ("inputs", "outputs", "research_records")
+_STAGE_SPEC_FIELDS = frozenset(
+    {
+        "schema_version",
+        "stage",
+        "module",
+        "command",
+        "adapter",
+        "summary",
+        "inputs",
+        "outputs",
+        "research_records",
+        "failure_classes",
+    }
+)
+
 #: Observable behaviour contracts per workflow.  The command prefix is always
 #: ``uv run ildivino <stage>`` because that is how the repository documents
 #: invocation today; adapters append stage arguments without rewriting them.
@@ -166,8 +195,12 @@ def validate_stage_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
     """Validate a stage specification and return a plain JSON-ready copy."""
     if not isinstance(spec, Mapping):
         raise ValidationError("stage spec must be an object")
-    if spec.get("schema_version") != SCHEMA_VERSION:
+    version = spec.get("schema_version")
+    if version not in SUPPORTED_STAGE_SPEC_VERSIONS:
         raise ValidationError(f"unsupported stage spec schema: {spec.get('schema_version')!r}")
+    extra = sorted(set(spec) - _STAGE_SPEC_FIELDS)
+    if extra:
+        raise ValidationError(f"stage spec contains unsupported fields: {', '.join(extra)}")
     stage = spec.get("stage")
     if stage not in _WORKFLOW_SPECS:
         raise ValidationError(f"unknown workflow stage: {stage!r}")
@@ -177,12 +210,22 @@ def validate_stage_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
     command = spec.get("command")
     expected_command = ["uv", "run", "ildivino", stage]
     if list(command or []) != expected_command:
-        raise ValidationError(f"stage {stage} command must be {expected_command}")
+        raise ValidationError(
+            f"stage {stage} command must be {expected_command}; "
+            "unsupported legacy paths are rejected"
+        )
     adapter = spec.get("adapter")
     if not isinstance(adapter, Mapping):
         raise ValidationError("stage spec requires an adapter object")
-    check_id(adapter.get("name"), "adapter name")
-    _check_version(adapter.get("version"))
+    adapter_name = check_id(adapter.get("name"), "adapter name")
+    adapter_version = _check_version(adapter.get("version"))
+    supported_versions = SUPPORTED_ADAPTER_VERSIONS.get(adapter_name)
+    if supported_versions is None:
+        raise ValidationError(f"unsupported migration adapter path: {adapter_name!r}")
+    if adapter_version not in supported_versions:
+        raise ValidationError(
+            f"unsupported migration adapter version: {adapter_name} {adapter_version}"
+        )
     summary = spec.get("summary")
     if not isinstance(summary, str) or not summary.strip():
         raise ValidationError("stage spec requires a non-empty summary")
@@ -231,10 +274,24 @@ def contract_of(spec: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def validate_adapter_command(command: Sequence[str]) -> list[str]:
+    """Validate a migration invocation command and reject legacy paths."""
+    if not isinstance(command, (list, tuple)) or not command:
+        raise ValidationError("migration adapter command must be a non-empty list")
+    normalized = [str(part) for part in command]
+    if normalized[:3] != ["uv", "run", "ildivino"]:
+        raise ValidationError(f"unsupported legacy migration path: {' '.join(normalized)}")
+    if len(normalized) < 4 or normalized[3] not in _WORKFLOW_SPECS:
+        raise ValidationError(
+            f"unsupported migration adapter stage in command: {' '.join(normalized)}"
+        )
+    return normalized
+
+
 def stage_command(stage: str, args: Sequence[str] = ()) -> list[str]:
     """Return the CLI argv for *stage* with optional extra arguments."""
     spec = stage_spec(stage)
-    return [*spec["command"], *(str(arg) for arg in args)]
+    return validate_adapter_command([*spec["command"], *(str(arg) for arg in args)])
 
 
 def preserved_research_records(stage: str) -> tuple[str, ...]:
@@ -260,10 +317,22 @@ def register_stage(
     status: str = "supported",
     replacement: str | None = None,
     supersedes: str | None = None,
+    spec: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Persist a versioned stage record for *principal*."""
+    """Persist a versioned stage record for *principal*.
+
+    A supplied *spec* must remain inside the currently supported contract and
+    cannot expand the previous stage's authority without a recorded approval.
+    """
     check_id(principal, "principal id")
-    spec = stage_spec(stage)
+    if spec is None:
+        resolved_spec = stage_spec(stage)
+    else:
+        resolved_spec = validate_stage_spec(spec)
+        if resolved_spec["stage"] != stage:
+            raise ValidationError(
+                f"stage spec stage {resolved_spec['stage']!r} does not match {stage!r}"
+            )
     if status not in _STATUSES:
         raise ValidationError(f"invalid stage status: {status!r}")
     if status == "retired" and not replacement:
@@ -273,6 +342,18 @@ def register_stage(
         if replacement == stage:
             raise ValidationError("a stage cannot replace itself")
     existing = _stage_records(store, principal, stage)
+    previous_contract = (
+        contract_of(existing[-1]["spec"]) if existing else contract_of(stage_spec(stage))
+    )
+    next_contract = contract_of(resolved_spec)
+    if existing or resolved_spec != stage_spec(stage):
+        verify_migration_authority(
+            store,
+            principal,
+            stage,
+            previous_contract=previous_contract,
+            next_contract=next_contract,
+        )
     version = len(existing) + 1
     record = {
         "schema_version": SCHEMA_VERSION,
@@ -281,8 +362,8 @@ def register_stage(
         "status": status,
         "replacement": replacement,
         "supersedes": supersedes,
-        "spec": spec,
-        "contract_digest": digest_object(contract_of(spec)),
+        "spec": resolved_spec,
+        "contract_digest": digest_object(next_contract),
     }
     store.put_record(principal, "workflow_stages", f"{stage}.v{version}", record)
     return record
@@ -380,6 +461,136 @@ def approve_regression(
     }
     store.put_record(principal, "decisions", decision_id, record)
     return record
+
+
+def _contract_authority(contract: Mapping[str, Any]) -> dict[str, set[str]]:
+    if not isinstance(contract, Mapping):
+        raise ValidationError("migration contract must be an object")
+    authority: dict[str, set[str]] = {}
+    for field in MIGRATION_AUTHORITY_FIELDS:
+        values = contract.get(field)
+        if not isinstance(values, (list, tuple)):
+            raise ValidationError(f"migration contract requires a {field} list")
+        if any(not isinstance(value, str) or not value.strip() for value in values):
+            raise ValidationError(f"migration contract has invalid entries in {field}")
+        authority[field] = set(values)
+    return authority
+
+
+def stage_authority(contract: Mapping[str, Any]) -> dict[str, list[str]]:
+    """Return the declared authority grant of a migration stage contract."""
+    authority = _contract_authority(contract)
+    return {field: sorted(authority[field]) for field in MIGRATION_AUTHORITY_FIELDS}
+
+
+def authority_expansion(
+    previous_contract: Mapping[str, Any], next_contract: Mapping[str, Any]
+) -> dict[str, list[str]]:
+    """Return authority grants added by *next_contract* over *previous_contract*."""
+    previous = _contract_authority(previous_contract)
+    following = _contract_authority(next_contract)
+    expansion: dict[str, list[str]] = {}
+    for field in MIGRATION_AUTHORITY_FIELDS:
+        added = sorted(following[field] - previous[field])
+        if added:
+            expansion[field] = added
+    return expansion
+
+
+def approve_migration_authority(
+    store: Store,
+    principal: str,
+    stage: str,
+    *,
+    previous_contract: Mapping[str, Any],
+    next_contract: Mapping[str, Any],
+    approved_by: str,
+    reason: str,
+    evidence_refs: Sequence[str],
+) -> dict[str, Any]:
+    """Record explicit, attributable approval for an authority expansion."""
+    check_id(principal, "principal id")
+    if stage not in _WORKFLOW_SPECS:
+        raise ValidationError(f"unknown workflow stage: {stage!r}")
+    if not isinstance(approved_by, str) or not approved_by.strip():
+        raise ValidationError("authority approval requires approved_by")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValidationError("authority approval requires a reason")
+    refs = [str(ref) for ref in evidence_refs]
+    if not refs or any(not ref.strip() for ref in refs):
+        raise ValidationError("authority approval requires evidence_refs")
+    expansion = authority_expansion(previous_contract, next_contract)
+    if not expansion:
+        raise ValidationError("contracts do not expand migration authority")
+    previous_digest = digest_object(dict(previous_contract))
+    next_digest = digest_object(dict(next_contract))
+    decision_id = (
+        f"migration-authority-{stage}-"
+        f"{previous_digest.split(':', 1)[1][:8]}-"
+        f"{next_digest.split(':', 1)[1][:8]}"
+    )
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "decision_id": decision_id,
+        "kind": "migration_authority_approval",
+        "stage": stage,
+        "previous_digest": previous_digest,
+        "next_digest": next_digest,
+        "expansion": expansion,
+        "approved_by": approved_by,
+        "reason": reason,
+        "evidence_refs": refs,
+    }
+    store.put_record(principal, "decisions", decision_id, record)
+    return record
+
+
+def verify_migration_authority(
+    store: Store,
+    principal: str,
+    stage: str,
+    *,
+    previous_contract: Mapping[str, Any],
+    next_contract: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Reject implicit authority expansion across a migration boundary."""
+    check_id(principal, "principal id")
+    if stage not in _WORKFLOW_SPECS:
+        raise ValidationError(f"unknown workflow stage: {stage!r}")
+    expansion = authority_expansion(previous_contract, next_contract)
+    if not expansion:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "ok": True,
+            "stage": stage,
+            "expanded": False,
+            "expansion": {},
+        }
+    previous_digest = digest_object(dict(previous_contract))
+    next_digest = digest_object(dict(next_contract))
+    for decision in store.list_records(principal, "decisions"):
+        if (
+            decision.get("kind") == "migration_authority_approval"
+            and decision.get("stage") == stage
+            and decision.get("previous_digest") == previous_digest
+            and decision.get("next_digest") == next_digest
+            and isinstance(decision.get("approved_by"), str)
+            and decision["approved_by"].strip()
+            and isinstance(decision.get("reason"), str)
+            and decision["reason"].strip()
+            and decision.get("evidence_refs")
+        ):
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "ok": True,
+                "stage": stage,
+                "expanded": True,
+                "expansion": expansion,
+                "decision_id": decision["decision_id"],
+            }
+    raise ValidationError(
+        f"migration cannot expand authority implicitly for stage {stage}: {expansion}"
+    )
 
 
 def _changed_keys(baseline: Mapping[str, Any], observed: Mapping[str, Any]) -> list[str]:
@@ -630,3 +841,147 @@ def migration_mapping(store: Store, principal: str) -> list[dict[str, Any]]:
             }
         )
     return mapping
+
+
+def _validate_stage_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(record, Mapping):
+        raise ValidationError("historical stage manifest must be an object")
+    record_version = record.get("schema_version")
+    if record_version not in SUPPORTED_STAGE_SPEC_VERSIONS:
+        raise ValidationError(f"unsupported historical manifest schema: {record_version!r}")
+    spec = record.get("spec")
+    validated_spec = validate_stage_spec(spec)
+    stage = record.get("stage")
+    if validated_spec["stage"] != stage:
+        raise ValidationError(
+            f"historical manifest stage mismatch: record={stage!r} spec={validated_spec['stage']!r}"
+        )
+    contract = contract_of(validated_spec)
+    digest = digest_object(contract)
+    if record.get("contract_digest") != digest:
+        raise ValidationError(f"historical manifest contract digest mismatch for stage {stage}")
+    version = record.get("version")
+    if isinstance(version, bool) or not isinstance(version, int) or version <= 0:
+        raise ValidationError("historical manifest version must be a positive integer")
+    status = record.get("status")
+    if status not in _STATUSES:
+        raise ValidationError(f"invalid historical manifest status: {status!r}")
+    if status == "retired" and not record.get("replacement"):
+        raise ValidationError("retired historical manifest requires a replacement")
+    return {
+        "stage": stage,
+        "version": version,
+        "status": status,
+        "replacement": record.get("replacement"),
+        "adapter": dict(validated_spec["adapter"]),
+        "module": validated_spec["module"],
+        "command": list(validated_spec["command"]),
+        "contract_digest": digest,
+        "intended_behavior": contract,
+    }
+
+
+def historical_manifests(
+    store: Store, principal: str, stage: str | None = None
+) -> list[dict[str, Any]]:
+    """Return validated historical stage manifests in version order."""
+    check_id(principal, "principal id")
+    if stage is not None and stage not in _WORKFLOW_SPECS:
+        raise ValidationError(f"unknown workflow stage: {stage!r}")
+    stages = (stage,) if stage is not None else STAGES
+    manifests: list[dict[str, Any]] = []
+    for current in stages:
+        records = _stage_records(store, principal, current)
+        expected_version = 1
+        for record in records:
+            entry = _validate_stage_record(record)
+            if entry["version"] != expected_version:
+                raise ValidationError(
+                    f"historical manifest version sequence broken for stage {current}"
+                )
+            expected_version += 1
+            manifests.append(entry)
+    return manifests
+
+
+def historical_contract(store: Store, principal: str, stage: str, version: int) -> dict[str, Any]:
+    """Return the intended behavior contract recorded for a historical version."""
+    check_id(principal, "principal id")
+    if stage not in _WORKFLOW_SPECS:
+        raise ValidationError(f"unknown workflow stage: {stage!r}")
+    if isinstance(version, bool) or not isinstance(version, int) or version <= 0:
+        raise ValidationError("historical manifest version must be a positive integer")
+    for entry in historical_manifests(store, principal, stage):
+        if entry["version"] == version:
+            return entry["intended_behavior"]
+    raise NotFound(f"historical manifest {stage}.v{version}")
+
+
+def migration_compatibility_matrix(store: Store, principal: str) -> dict[str, Any]:
+    """Return the supported stage/adapter/version matrix for *principal*."""
+    check_id(principal, "principal id")
+    stages = []
+    for stage in STAGES:
+        current = current_stage(store, principal, stage)
+        spec = validate_stage_spec(current["spec"])
+        stages.append(
+            {
+                "stage": stage,
+                "status": current["status"],
+                "version": current["version"],
+                "module": spec["module"],
+                "command": list(spec["command"]),
+                "adapter": dict(spec["adapter"]),
+                "replacement": current["replacement"],
+                "research_records": list(spec["research_records"]),
+                "contract_digest": current["contract_digest"],
+                "baseline_count": len(_baseline_records(store, principal, stage)),
+            }
+        )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "principal": principal,
+        "supported_stage_spec_versions": sorted(SUPPORTED_STAGE_SPEC_VERSIONS),
+        "supported_adapter_versions": {
+            name: sorted(versions) for name, versions in SUPPORTED_ADAPTER_VERSIONS.items()
+        },
+        "unsupported_legacy_paths": list(UNSUPPORTED_LEGACY_PATHS),
+        "stages": stages,
+    }
+
+
+def audit_migration_adapters(store: Store, principal: str) -> dict[str, Any]:
+    """Audit adapter compatibility, historical manifests and authority bounds."""
+    check_id(principal, "principal id")
+    matrix = migration_compatibility_matrix(store, principal)
+    manifests = historical_manifests(store, principal)
+    for stage in STAGES:
+        canonical_contract = contract_of(stage_spec(stage))
+        previous = canonical_contract
+        for entry in (item for item in manifests if item["stage"] == stage):
+            verify_migration_authority(
+                store,
+                principal,
+                stage,
+                previous_contract=canonical_contract,
+                next_contract=entry["intended_behavior"],
+            )
+            verify_migration_authority(
+                store,
+                principal,
+                stage,
+                previous_contract=previous,
+                next_contract=entry["intended_behavior"],
+            )
+            previous = entry["intended_behavior"]
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "principal": principal,
+        "ok": True,
+        "matrix": matrix,
+        "historical_manifests": {
+            "total": len(manifests),
+            "verified": len(manifests),
+            "items": manifests,
+        },
+    }

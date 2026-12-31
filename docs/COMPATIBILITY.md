@@ -108,3 +108,44 @@ form one traceable chain.
   regression verification; see `docs/MIGRATION.md`.
 - `src/il_conduttore/capability.py` — versioned capabilities, links, changes,
   and deprecation chains.
+
+## Supported contract matrix
+
+The harness publishes the versions it accepts before execution through
+`principals.supported_contract_matrix()` and `migration.migration_compatibility_matrix()`.
+
+| Contract | Supported versions | Enforcement |
+| --- | --- | --- |
+| Principal manifest schema | `1` | Unsupported schema versions are rejected by `validate_manifest` before registration/onboarding. |
+| Harness compatibility contract | `1` | Manifests must declare a supported harness contract version; unsupported claims fail validation. |
+| Manifest vocabularies | `PURPOSES`, `MODALITIES`, trust/disclosure levels, resource kinds, actions, completion kinds and extension kinds returned by `supported_contract_matrix()` | Unknown capability, policy, resource, operation or completion fields are rejected. |
+| Migration stage specification | `1` (`SCHEMA_VERSION`) | Unknown fields, stages, legacy module paths and non-`uv run ildivino <stage>` commands are rejected by `validate_stage_spec` and `validate_adapter_command`. |
+| Migration adapter | `ildivino-cli` version `1.0.0` | Unknown adapter names/versions are rejected before stage execution; legacy invocation paths listed in `UNSUPPORTED_LEGACY_PATHS` are never accepted. |
+| Model artifact contract | `1.0` | Required identity, digest, tokenizer/template, capabilities, tasks, runtime compatibility, evaluation and licensing fields are validated before artifact registration or adapter construction. |
+| Domain evaluation contract | `1.0` | Structured payloads require subject, provenance, status and quality findings; failed/blocked states require explicit details. |
+
+## Model artifact and domain verification contracts
+
+`models.register_model_artifact` accepts a versioned artifact declaring model
+identity, artifact digest, tokenizer, chat template, declared capabilities
+(modalities, features, output formats, token limits, batch size and default
+sampling), supported tasks, runtime compatibility entries, evaluation report,
+licensing and known limitations. `models.build_model_artifact_adapter` builds a
+runtime adapter only when the supplied provider, revision and precision match a
+declared compatibility entry and the host capability requirements are satisfied;
+it never downloads or executes a local model by itself.
+
+`models.DomainVerificationAdapter` accepts normalized domain evaluation payloads
+directly and returns validated findings without importing domain runtime code.
+`models.record_domain_verification` records accepted completed, failed or blocked
+evaluations under the principal's `domain_verifications` collection.
+
+## Migration adapter audit and authority policy
+
+`migration.audit_migration_adapters` checks the staged adapter matrix, every
+historical stage manifest and authority expansion across recorded stage
+versions. Declared authority is the stage contract's `inputs`, `outputs` and
+`research_records`; `verify_migration_authority` rejects implicit expansion with
+`ValidationError`. Expansion requires an attributable
+`approve_migration_authority` decision with approver, reason and evidence refs;
+`register_stage` enforces that check before persisting a stage version.

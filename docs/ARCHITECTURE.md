@@ -70,3 +70,45 @@ records its version and declared prerequisites; unsupported parameters are rejec
 
 `uv run pytest tests/test_core.py tests/test_architecture.py -q` verifies the
 storage/identity contracts and the one-way import boundaries documented here.
+
+## Component and dependency inventory
+
+The harness is a set of small control-plane modules with one-way imports from
+domain-neutral contracts toward execution adapters:
+
+- `src/il_conduttore/core.py` — filesystem-backed records, digests, canonical
+  JSON, validation and authorization primitives. Imports only the standard library.
+- `src/il_conduttore/principals.py` — principal manifest contracts, onboarding,
+  capability enforcement, broker mediation, isolation audits and credential
+  verification. Depends on `core.py` and declares no domain logic.
+- `src/il_conduttore/models.py` — model identity, runtime compatibility,
+  capability validation, model artifact contracts, inference adapters, domain
+  evaluation adapter contracts and domain verification records. Depends on `core.py`.
+- `src/il_conduttore/execution.py` — sandboxed execution and worker lifecycle
+  adapters. Depends on `core.py`.
+- `src/il_conduttore/capability.py` — versioned capability definitions, links,
+  changes and deprecation chains.
+- `src/il_conduttore/pipeline.py` — pipeline and evaluation orchestration.
+- `src/il_conduttore/release.py` — release verification, controlled adoption,
+  rollback and continuous improvement compatibility.
+- `src/il_conduttore/migration.py` — versioned workflow stage adapters,
+  baseline regression verification, historical manifest preservation and
+  migration authority bounds. Depends on `core.py` and `models.py`.
+- `src/il_conduttore/migration.py` adapter contracts for `il_divino` are
+  declared as data; the harness does not import an external domain runtime.
+
+Principal manifests are the boundary contract between the control plane and a
+principal. `validate_manifest` maps every manifest into required fields,
+capabilities, resources, operations, completion conditions, extensions and
+policy versions before onboarding; `manifest_requirements` exposes that mapping
+and `supported_contract_matrix` publishes the accepted schema, harness contract
+and vocabulary versions. Unsupported manifest versions are rejected before a
+principal is registered or any execution begins.
+
+Non-design principals are first-class manifests: `independent_archive` is a
+qualified non-design principal that onboards and executes through the generic
+broker without core runtime changes, while `web_interface` is a draft principal
+for browser-mediated submission/retrieval flows. Model capabilities are declared
+in the model artifact contract, validated per declared task before an artifact
+is registered or adapted, and domain evaluation results cross the domain
+boundary only through `DomainVerificationAdapter` structured payloads.

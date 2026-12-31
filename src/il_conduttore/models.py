@@ -53,6 +53,8 @@ MODEL_SELECTIONS = "model_selections"
 MODEL_LIFECYCLE = "model_lifecycle"
 INFERENCE_RUNS = "inference_runs"
 WEIGHT_CACHE = "weight_cache"
+MODEL_ARTIFACTS = "model_artifacts"
+DOMAIN_VERIFICATIONS = "domain_verifications"
 
 
 # ---------------------------------------------------------------------------
@@ -1422,6 +1424,10 @@ class UnsupportedTaskError(ValidationError):
     """A request task is not supported by the selected backend."""
 
 
+class UnsupportedCapabilityError(ValidationError):
+    """Declared model capabilities cannot satisfy the requested task or feature."""
+
+
 class TransportError(HarnessError):
     """An injected transport failure with explicit error semantics."""
 
@@ -1823,6 +1829,11 @@ class RemoteAdapter:
         supported_precisions: Sequence[str] | None = None,
         supported_sampling: Sequence[str] = DEFAULT_SAMPLING,
         supported_templates: Sequence[str] | None = None,
+        supported_features: Sequence[str] | None = None,
+        supported_modalities: Sequence[str] | None = None,
+        supported_output_formats: Sequence[str] | None = None,
+        max_input_tokens: int | None = None,
+        max_output_tokens: int | None = None,
         max_batch_size: int = 8,
         default_timeout_s: float | None = None,
         qualification_id: str | None = None,
@@ -1866,11 +1877,67 @@ class RemoteAdapter:
             if supported_templates is None
             else frozenset(_string_list(supported_templates, "supported_templates"))
         )
+        if supported_features is None:
+            derived_features: set[str] = set()
+            for task in normalized_parameters:
+                derived_features.update(_TASK_DEFAULT_FEATURES[task])
+                if task in {"text", "structured"}:
+                    derived_features.add("streaming")
+            if self.supported_templates is not None:
+                derived_features.add("chat_template")
+            features_values: set[str] | frozenset[str] = derived_features
+        else:
+            features_values = frozenset(_string_list(supported_features, "supported_features"))
+        self.supported_features = frozenset(features_values)
+        unknown_features = sorted(self.supported_features - MODEL_FEATURES)
+        if unknown_features:
+            raise ValidationError(f"unsupported model feature: {', '.join(unknown_features)}")
+        if supported_modalities is None:
+            derived_modalities: set[str] = set()
+            for task in normalized_parameters:
+                derived_modalities.update(TASK_REQUIRED_MODALITIES[task])
+            modalities_values: set[str] | frozenset[str] = derived_modalities
+        else:
+            modalities_values = frozenset(
+                _string_list(supported_modalities, "supported_modalities")
+            )
+        self.supported_modalities = frozenset(modalities_values)
+        unknown_modalities = sorted(self.supported_modalities - MODEL_MODALITIES)
+        if unknown_modalities:
+            raise ValidationError(f"unsupported model modality: {', '.join(unknown_modalities)}")
+        if supported_output_formats is None:
+            derived_formats: set[str] = set()
+            for task in normalized_parameters:
+                derived_formats.add(_TASK_DEFAULT_OUTPUT_FORMAT[task])
+            formats_values: set[str] | frozenset[str] = derived_formats
+        else:
+            formats_values = frozenset(
+                _string_list(supported_output_formats, "supported_output_formats")
+            )
+        self.supported_output_formats = frozenset(formats_values)
+        unknown_formats = sorted(self.supported_output_formats - MODEL_OUTPUT_FORMATS)
+        if unknown_formats:
+            raise ValidationError(f"unsupported model output format: {', '.join(unknown_formats)}")
+        self.max_input_tokens = _validate_optional_positive_int(
+            max_input_tokens, "max_input_tokens"
+        )
+        self.max_output_tokens = _validate_optional_positive_int(
+            max_output_tokens, "max_output_tokens"
+        )
         if isinstance(max_batch_size, bool) or not isinstance(max_batch_size, int):
             raise ValidationError("max_batch_size must be a positive integer")
         if max_batch_size <= 0:
             raise ValidationError("max_batch_size must be a positive integer")
         self.max_batch_size = max_batch_size
+        if self.max_batch_size > 1 and "batch" not in self.supported_features:
+            self.supported_features = self.supported_features | {"batch"}
+        declared_capabilities = {
+            "modalities": sorted(self.supported_modalities),
+            "features": sorted(self.supported_features),
+            "supported_output_formats": sorted(self.supported_output_formats),
+        }
+        for task in normalized_parameters:
+            validate_model_capabilities(declared_capabilities, task=task)
         self.default_timeout_s = (
             None
             if default_timeout_s is None
@@ -1914,6 +1981,33 @@ class RemoteAdapter:
             dimensions = request.parameters["dimensions"]
             if isinstance(dimensions, bool) or not isinstance(dimensions, int) or dimensions <= 0:
                 raise UnsupportedParameterError("dimensions must be a positive integer")
+        validate_model_capabilities(
+            {
+                "modalities": sorted(self.supported_modalities),
+                "features": sorted(self.supported_features),
+                "supported_output_formats": sorted(self.supported_output_formats),
+            },
+            task=request.task,
+            stream=request.stream,
+        )
+        if self.max_output_tokens is not None:
+            for mapping_name, mapping in (
+                ("sampling", request.sampling),
+                ("parameters", request.parameters),
+            ):
+                for key in ("max_tokens", "max_output_tokens"):
+                    if key not in mapping:
+                        continue
+                    value = mapping[key]
+                    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                        raise UnsupportedParameterError(
+                            f"{mapping_name}.{key} must be a positive integer"
+                        )
+                    if value > self.max_output_tokens:
+                        raise UnsupportedCapabilityError(
+                            f"{mapping_name}.{key} {value} exceeds declared max_output_tokens "
+                            f"{self.max_output_tokens}"
+                        )
         return precision
 
     def _effective_timeout(
@@ -2367,6 +2461,774 @@ def run_workload(
         "results": results,
     }
     return store.put_record(pid, INFERENCE_RUNS, run_id, record)
+
+
+# ---------------------------------------------------------------------------
+# CON-403 / CON-501: model capabilities and approved model artifact contract
+# ---------------------------------------------------------------------------
+MODEL_ARTIFACT_CONTRACT_VERSION = "1.0"
+SUPPORTED_MODEL_ARTIFACT_CONTRACT_VERSIONS = frozenset({MODEL_ARTIFACT_CONTRACT_VERSION})
+
+MODEL_MODALITIES = frozenset({"text", "image", "audio", "video"})
+MODEL_FEATURES = frozenset(
+    {
+        "streaming",
+        "structured_output",
+        "embeddings",
+        "batch",
+        "multimodal",
+        "chat_template",
+        "tool_calling",
+        "reasoning",
+        "vision",
+    }
+)
+MODEL_OUTPUT_FORMATS = frozenset({"text", "image", "embedding", "json", "multimodal"})
+
+TASK_REQUIRED_MODALITIES: dict[str, frozenset[str]] = {
+    "text": frozenset({"text"}),
+    "image": frozenset({"image"}),
+    "embedding": frozenset({"text"}),
+    "structured": frozenset({"text"}),
+    "multimodal": frozenset({"text", "image"}),
+}
+TASK_REQUIRED_FEATURES: dict[str, frozenset[str]] = {
+    "text": frozenset(),
+    "image": frozenset(),
+    "embedding": frozenset({"embeddings"}),
+    "structured": frozenset({"structured_output"}),
+    "multimodal": frozenset({"multimodal"}),
+}
+TASK_OUTPUT_FORMATS: dict[str, frozenset[str]] = {
+    "text": frozenset({"text"}),
+    "image": frozenset({"image"}),
+    "embedding": frozenset({"embedding"}),
+    "structured": frozenset({"json"}),
+    "multimodal": frozenset({"text", "multimodal"}),
+}
+_TASK_DEFAULT_FEATURES: dict[str, frozenset[str]] = {
+    "text": frozenset({"streaming"}),
+    "image": frozenset(),
+    "embedding": frozenset({"embeddings"}),
+    "structured": frozenset({"structured_output", "streaming"}),
+    "multimodal": frozenset({"multimodal"}),
+}
+_TASK_DEFAULT_OUTPUT_FORMAT = {
+    "text": "text",
+    "image": "image",
+    "embedding": "embedding",
+    "structured": "json",
+    "multimodal": "text",
+}
+_CAPABILITY_ALLOWED_FIELDS = frozenset(
+    {
+        "modalities",
+        "features",
+        "supported_output_formats",
+        "max_input_tokens",
+        "max_output_tokens",
+        "max_batch_size",
+        "default_sampling",
+    }
+)
+
+
+def _validate_optional_positive_int(value: Any, what: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValidationError(f"{what} must be a positive integer")
+    return value
+
+
+def _validate_bool(value: Any, what: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValidationError(f"{what} must be a boolean")
+    return value
+
+
+def _normalize_model_capabilities(capabilities: Any) -> dict[str, Any]:
+    data = _mapping(capabilities, "model capabilities")
+    _no_unknown(data, _CAPABILITY_ALLOWED_FIELDS, "model capabilities")
+    for required in ("modalities", "features", "supported_output_formats"):
+        if required not in data:
+            raise ValidationError(f"model capabilities require {required}")
+    modalities = _string_list(data["modalities"], "model capabilities.modalities", non_empty=True)
+    if len(set(modalities)) != len(modalities):
+        raise ValidationError("model capabilities.modalities must not contain duplicates")
+    unknown_modalities = sorted(set(modalities) - MODEL_MODALITIES)
+    if unknown_modalities:
+        raise ValidationError(f"unsupported model modality: {', '.join(unknown_modalities)}")
+    features = _string_list(data["features"], "model capabilities.features")
+    if len(set(features)) != len(features):
+        raise ValidationError("model capabilities.features must not contain duplicates")
+    unknown_features = sorted(set(features) - MODEL_FEATURES)
+    if unknown_features:
+        raise ValidationError(f"unsupported model feature: {', '.join(unknown_features)}")
+    output_formats = _string_list(
+        data["supported_output_formats"],
+        "model capabilities.supported_output_formats",
+        non_empty=True,
+    )
+    if len(set(output_formats)) != len(output_formats):
+        raise ValidationError(
+            "model capabilities.supported_output_formats must not contain duplicates"
+        )
+    unknown_formats = sorted(set(output_formats) - MODEL_OUTPUT_FORMATS)
+    if unknown_formats:
+        raise ValidationError(f"unsupported model output format: {', '.join(unknown_formats)}")
+    normalized: dict[str, Any] = {
+        "modalities": sorted(modalities),
+        "features": sorted(features),
+        "supported_output_formats": sorted(output_formats),
+    }
+    for key in ("max_input_tokens", "max_output_tokens", "max_batch_size"):
+        if key in data:
+            value = data[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValidationError(f"model capabilities.{key} must be a positive integer")
+            normalized[key] = value
+    if "default_sampling" in data:
+        sampling = _mapping(data["default_sampling"], "model capabilities.default_sampling")
+        _no_unknown(sampling, DEFAULT_SAMPLING, "model capabilities.default_sampling")
+        _canonical_check(sampling, "model capabilities.default_sampling")
+        normalized["default_sampling"] = dict(sampling)
+    return normalized
+
+
+def validate_model_capabilities(
+    capabilities: Mapping[str, Any], *, task: str, stream: bool = False
+) -> dict[str, Any]:
+    """Validate a declared capability object against *task* requirements.
+
+    Capability declarations only name supported modalities, features and output
+    formats; callers never assume an undeclared feature.  Unsupported modalities
+    and features fail explicitly with :class:`UnsupportedCapabilityError`.
+    """
+    if task not in TASKS:
+        raise ValidationError(f"unsupported task: {task}")
+    if not isinstance(stream, bool):
+        raise ValidationError("stream must be a boolean")
+    normalized = _normalize_model_capabilities(capabilities)
+    modalities = set(normalized["modalities"])
+    features = set(normalized["features"])
+    output_formats = set(normalized["supported_output_formats"])
+    missing_modalities = sorted(TASK_REQUIRED_MODALITIES[task] - modalities)
+    if missing_modalities:
+        raise UnsupportedCapabilityError(
+            f"model capabilities cannot satisfy task {task!r}: unsupported modalities "
+            f"{', '.join(missing_modalities)}"
+        )
+    missing_features = sorted(TASK_REQUIRED_FEATURES[task] - features)
+    if missing_features:
+        raise UnsupportedCapabilityError(
+            f"model capabilities cannot satisfy task {task!r}: unsupported features "
+            f"{', '.join(missing_features)}"
+        )
+    if stream:
+        if task not in STREAMABLE_TASKS:
+            raise UnsupportedCapabilityError(
+                f"model capabilities cannot stream task {task!r}: streaming unsupported"
+            )
+        if "streaming" not in features:
+            raise UnsupportedCapabilityError(
+                f"model capabilities cannot satisfy task {task!r}: unsupported feature streaming"
+            )
+    expected_formats = TASK_OUTPUT_FORMATS[task]
+    if not (expected_formats & output_formats):
+        raise UnsupportedCapabilityError(
+            f"model capabilities cannot satisfy task {task!r}: unsupported output format; "
+            f"expected one of {', '.join(sorted(expected_formats))}"
+        )
+    return normalized
+
+
+MODEL_ARTIFACT_REQUIRED_FIELDS = frozenset(
+    {
+        "contract_version",
+        "model_id",
+        "revision_id",
+        "revision",
+        "publisher",
+        "architecture",
+        "artifact_digest",
+        "tokenizer",
+        "chat_template",
+        "capabilities",
+        "supported_tasks",
+        "runtime_compatibility",
+        "evaluation_report",
+        "licensing",
+        "known_limitations",
+    }
+)
+MODEL_ARTIFACT_ALLOWED_FIELDS = MODEL_ARTIFACT_REQUIRED_FIELDS | frozenset(
+    {
+        "supersedes",
+        "preprocessing",
+        "adaptations",
+        "artifact_size_bytes",
+        "artifact_format",
+        "quantization",
+    }
+)
+
+
+def _validate_chat_template(value: Any) -> str | dict[str, Any]:
+    if isinstance(value, str):
+        return _text(value, "chat_template")
+    data = _mapping(value, "chat_template")
+    if not data:
+        raise ValidationError("chat_template must not be empty")
+    _canonical_check(data, "chat_template")
+    return data
+
+
+def _validate_evaluation_report(value: Any) -> dict[str, Any]:
+    data = _mapping(value, "evaluation_report")
+    allowed = frozenset({"report_id", "digest", "ref", "notes"})
+    _no_unknown(data, allowed, "evaluation_report")
+    normalized: dict[str, Any] = {
+        "report_id": check_id(data.get("report_id"), "evaluation_report.report_id"),
+        "digest": check_digest(data.get("digest")),
+    }
+    for key in ("ref", "notes"):
+        if key in data:
+            normalized[key] = _text(data[key], f"evaluation_report.{key}")
+    return normalized
+
+
+def _validate_licensing(value: Any) -> dict[str, Any]:
+    data = _mapping(value, "licensing")
+    allowed = frozenset({"license_id", "rights_ref", "commercial_use", "notes"})
+    _no_unknown(data, allowed, "licensing")
+    normalized: dict[str, Any] = {
+        "license_id": _text(data.get("license_id"), "licensing.license_id"),
+        "rights_ref": _text(data.get("rights_ref"), "licensing.rights_ref"),
+    }
+    if "commercial_use" in data:
+        normalized["commercial_use"] = _validate_bool(
+            data["commercial_use"], "licensing.commercial_use"
+        )
+    if "notes" in data:
+        normalized["notes"] = _text(data["notes"], "licensing.notes")
+    return normalized
+
+
+def validate_model_artifact(artifact: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a public model artifact contract before it is consumed."""
+    data = _mapping(artifact, "model artifact")
+    version = _text(data.get("contract_version"), "model artifact.contract_version")
+    if version not in SUPPORTED_MODEL_ARTIFACT_CONTRACT_VERSIONS:
+        raise ValidationError(f"unsupported model artifact contract_version: {version!r}")
+    _no_unknown(data, MODEL_ARTIFACT_ALLOWED_FIELDS, "model artifact")
+    missing = sorted(MODEL_ARTIFACT_REQUIRED_FIELDS - set(data))
+    if missing:
+        raise ValidationError(f"model artifact missing required fields: {', '.join(missing)}")
+    normalized: dict[str, Any] = {
+        "contract_version": version,
+        "model_id": _text(data["model_id"], "model artifact.model_id"),
+        "revision_id": check_id(data["revision_id"], "model artifact.revision_id"),
+        "revision": _text(data["revision"], "model artifact.revision"),
+        "publisher": _text(data["publisher"], "model artifact.publisher"),
+        "architecture": _text(data["architecture"], "model artifact.architecture"),
+        "artifact_digest": check_digest(data["artifact_digest"]),
+        "tokenizer": _validate_tokenizer_ref(data["tokenizer"]),
+        "chat_template": _validate_chat_template(data["chat_template"]),
+    }
+    capabilities = _normalize_model_capabilities(data["capabilities"])
+    for required in (
+        "max_input_tokens",
+        "max_output_tokens",
+        "max_batch_size",
+        "default_sampling",
+    ):
+        if required not in capabilities:
+            raise ValidationError(f"model artifact capabilities require {required}")
+    normalized["capabilities"] = capabilities
+    supported_tasks = _string_list(
+        data["supported_tasks"], "model artifact.supported_tasks", non_empty=True
+    )
+    if len(set(supported_tasks)) != len(supported_tasks):
+        raise ValidationError("model artifact.supported_tasks must not contain duplicates")
+    for task in supported_tasks:
+        if task not in TASKS:
+            raise ValidationError(f"unsupported task in model artifact: {task}")
+        validate_model_capabilities(capabilities, task=task)
+    normalized["supported_tasks"] = sorted(supported_tasks)
+    compatibility_raw = data["runtime_compatibility"]
+    if not isinstance(compatibility_raw, (list, tuple)) or not compatibility_raw:
+        raise ValidationError("model artifact.runtime_compatibility must be a non-empty list")
+    normalized["runtime_compatibility"] = [
+        _validate_environment(entry, f"model artifact.runtime_compatibility[{index}]")
+        for index, entry in enumerate(compatibility_raw)
+    ]
+    normalized["evaluation_report"] = _validate_evaluation_report(data["evaluation_report"])
+    normalized["licensing"] = _validate_licensing(data["licensing"])
+    limitations_raw = data["known_limitations"]
+    if not isinstance(limitations_raw, (list, tuple)):
+        raise ValidationError("model artifact.known_limitations must be a list")
+    normalized["known_limitations"] = [
+        _text(item, f"model artifact.known_limitations[{index}]")
+        for index, item in enumerate(limitations_raw)
+    ]
+    if "supersedes" in data:
+        normalized["supersedes"] = check_id(data["supersedes"], "model artifact.supersedes")
+    if "preprocessing" in data:
+        preprocessing = _mapping(data["preprocessing"], "model artifact.preprocessing")
+        _canonical_check(preprocessing, "model artifact.preprocessing")
+        normalized["preprocessing"] = dict(preprocessing)
+    if "adaptations" in data:
+        adaptations = data["adaptations"]
+        if not isinstance(adaptations, (list, tuple)):
+            raise ValidationError("model artifact.adaptations must be a list")
+        normalized_adaptations = []
+        for index, item in enumerate(adaptations):
+            entry = _mapping(item, f"model artifact.adaptations[{index}]")
+            _canonical_check(entry, f"model artifact.adaptations[{index}]")
+            normalized_adaptations.append(dict(entry))
+        normalized["adaptations"] = normalized_adaptations
+    if "artifact_size_bytes" in data:
+        size = data["artifact_size_bytes"]
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise ValidationError("model artifact.artifact_size_bytes must be a positive integer")
+        normalized["artifact_size_bytes"] = size
+    for key in ("artifact_format", "quantization"):
+        if key in data:
+            normalized[key] = _text(data[key], f"model artifact.{key}")
+    return normalized
+
+
+def register_model_artifact(
+    store: Store,
+    principal: str,
+    artifact_id: str,
+    artifact: Mapping[str, Any],
+    *,
+    supersedes: str | None = None,
+) -> dict[str, Any]:
+    """Validate and persist an immutable public model artifact contract."""
+    check_id(principal, "principal id")
+    check_id(artifact_id, "artifact id")
+    normalized = validate_model_artifact(artifact)
+    declared_supersedes = normalized.get("supersedes")
+    if supersedes is not None:
+        check_id(supersedes, "supersedes")
+        if declared_supersedes is not None and declared_supersedes != supersedes:
+            raise ValidationError(
+                "model artifact supersedes field does not match registry argument"
+            )
+        declared_supersedes = supersedes
+    if declared_supersedes is not None:
+        if declared_supersedes == artifact_id:
+            raise ValidationError("a model artifact cannot supersede itself")
+        previous = store.get_record(principal, MODEL_ARTIFACTS, declared_supersedes)
+        if previous.get("model_id") != normalized["model_id"]:
+            raise ValidationError(
+                "a model artifact can only supersede an artifact for the same model"
+            )
+        normalized["supersedes"] = declared_supersedes
+    record = {
+        "id": artifact_id,
+        "schema_version": SCHEMA_VERSION,
+        **normalized,
+    }
+    return store.put_record(principal, MODEL_ARTIFACTS, artifact_id, record)
+
+
+def get_model_artifact(store: Store, principal: str, artifact_id: str) -> dict[str, Any]:
+    """Return a registered model artifact contract."""
+    check_id(principal, "principal id")
+    check_id(artifact_id, "artifact id")
+    return store.get_record(principal, MODEL_ARTIFACTS, artifact_id)
+
+
+_DEFAULT_TASK_PARAMETERS = {
+    "text": ("max_output_tokens",),
+    "image": ("max_output_tokens",),
+    "embedding": ("dimensions",),
+    "structured": ("max_output_tokens", "json_mode"),
+    "multimodal": ("max_output_tokens",),
+}
+
+
+def build_model_artifact_adapter(
+    artifact: Mapping[str, Any],
+    *,
+    backend_id: str,
+    transport: Callable[..., Any],
+    provider: str,
+    provider_revision: str,
+    precision: str,
+    qualification_id: str | None = None,
+    supported_parameters: Mapping[str, Sequence[str]] | None = None,
+    supported_templates: Sequence[str] | None = None,
+    default_timeout_s: float | None = None,
+    clock: Callable[[], float] | None = None,
+) -> RemoteAdapter:
+    """Build a remote adapter from a validated public model artifact contract.
+
+    The adapter consumes only the public artifact contract; the caller still
+    injects the transport so no network or model execution occurs here.
+    """
+    normalized = validate_model_artifact(artifact)
+    provider = _text(provider, "provider")
+    provider_revision = _text(provider_revision, "provider_revision")
+    precision = _text(precision, "precision")
+    matching = [
+        entry
+        for entry in normalized["runtime_compatibility"]
+        if entry["provider"] == provider and entry["provider_revision"] == provider_revision
+    ]
+    if not matching:
+        raise UnsupportedCapabilityError(
+            f"model artifact does not declare runtime compatibility for provider "
+            f"{provider!r} revision {provider_revision!r}"
+        )
+    precisions = {entry["precision"] for entry in matching}
+    if precision not in precisions:
+        raise UnsupportedCapabilityError(
+            f"model artifact does not declare precision {precision!r} for provider "
+            f"{provider!r} revision {provider_revision!r}"
+        )
+    tasks = list(normalized["supported_tasks"])
+    if supported_parameters is None:
+        task_parameters = {task: _DEFAULT_TASK_PARAMETERS[task] for task in tasks}
+    else:
+        task_parameters = _mapping(supported_parameters, "supported_parameters")
+        if not task_parameters:
+            raise ValidationError("supported_parameters must not be empty")
+        unknown_tasks = sorted(set(task_parameters) - set(tasks))
+        if unknown_tasks:
+            raise ValidationError(
+                "supported_parameters declares tasks not supported by model artifact: "
+                + ", ".join(unknown_tasks)
+            )
+    if supported_templates is None:
+        chat_template = normalized["chat_template"]
+        if isinstance(chat_template, str):
+            templates = [chat_template]
+        elif "id" in chat_template:
+            templates = [str(chat_template["id"])]
+        elif "name" in chat_template:
+            templates = [str(chat_template["name"])]
+        else:
+            templates = None
+    else:
+        templates = supported_templates
+    capabilities = normalized["capabilities"]
+    identity = {
+        "model_id": normalized["model_id"],
+        "revision_id": normalized["revision_id"],
+        "revision": normalized["revision"],
+        "publisher": normalized["publisher"],
+    }
+    return RemoteAdapter(
+        backend_id=backend_id,
+        model_identity=identity,
+        provider=provider,
+        provider_revision=provider_revision,
+        precision=precision,
+        transport=transport,
+        supported_parameters=task_parameters,
+        supported_precisions=sorted(precisions),
+        supported_sampling=sorted(capabilities["default_sampling"]),
+        supported_templates=templates,
+        supported_features=capabilities["features"],
+        supported_modalities=capabilities["modalities"],
+        supported_output_formats=capabilities["supported_output_formats"],
+        max_input_tokens=capabilities["max_input_tokens"],
+        max_output_tokens=capabilities["max_output_tokens"],
+        max_batch_size=capabilities["max_batch_size"],
+        default_timeout_s=default_timeout_s,
+        qualification_id=qualification_id,
+        clock=clock,
+    )
+
+
+# ---------------------------------------------------------------------------
+# CON-503: domain verification adapter (structured external evaluations)
+# ---------------------------------------------------------------------------
+DOMAIN_EVALUATION_CONTRACT_VERSION = "1.0"
+SUPPORTED_DOMAIN_EVALUATION_CONTRACT_VERSIONS = frozenset({DOMAIN_EVALUATION_CONTRACT_VERSION})
+DOMAIN_EVALUATION_STATUSES = frozenset({"completed", "failed", "blocked"})
+QUALITY_FINDING_STATUSES = frozenset({"passed", "failed", "warning", "blocked", "not_evaluated"})
+QUALITY_FINDING_SEVERITIES = frozenset({"info", "warning", "error", "critical"})
+_DOMAIN_EVALUATION_REQUIRED = frozenset(
+    {
+        "contract_version",
+        "evaluation_id",
+        "status",
+        "subject",
+        "provenance",
+        "quality_findings",
+    }
+)
+_DOMAIN_EVALUATION_ALLOWED = _DOMAIN_EVALUATION_REQUIRED | frozenset(
+    {"failure", "blocked", "generated_at"}
+)
+
+
+def _validate_evaluation_subject(value: Any) -> dict[str, Any]:
+    data = _mapping(value, "domain evaluation.subject")
+    _no_unknown(
+        data,
+        frozenset({"model_id", "revision_id", "artifact_digest", "scope"}),
+        "domain evaluation.subject",
+    )
+    normalized: dict[str, Any] = {}
+    if "model_id" in data:
+        normalized["model_id"] = _text(data["model_id"], "domain evaluation.subject.model_id")
+    if "revision_id" in data:
+        normalized["revision_id"] = check_id(
+            data["revision_id"], "domain evaluation.subject.revision_id"
+        )
+    if "artifact_digest" in data:
+        normalized["artifact_digest"] = check_digest(data["artifact_digest"])
+    if "scope" in data:
+        normalized["scope"] = _text(data["scope"], "domain evaluation.subject.scope")
+    if not ({"model_id", "revision_id", "artifact_digest"} & set(normalized)):
+        raise ValidationError(
+            "domain evaluation.subject requires model_id, revision_id or artifact_digest"
+        )
+    return normalized
+
+
+def _validate_evaluation_provenance(value: Any) -> dict[str, Any]:
+    data = _mapping(value, "domain evaluation.provenance")
+    _no_unknown(
+        data,
+        frozenset({"producer", "producer_version", "command", "environment", "evidence_ref"}),
+        "domain evaluation.provenance",
+    )
+    normalized: dict[str, Any] = {
+        "producer": _text(data.get("producer"), "domain evaluation.provenance.producer"),
+        "producer_version": _text(
+            data.get("producer_version"),
+            "domain evaluation.provenance.producer_version",
+        ),
+    }
+    if "command" in data:
+        command = data["command"]
+        if not isinstance(command, (list, tuple)) or not command:
+            raise ValidationError("domain evaluation.provenance.command must be a non-empty list")
+        normalized["command"] = [
+            _text(part, f"domain evaluation.provenance.command[{index}]")
+            for index, part in enumerate(command)
+        ]
+    if "environment" in data:
+        environment = _mapping(data["environment"], "domain evaluation.provenance.environment")
+        _canonical_check(environment, "domain evaluation.provenance.environment")
+        normalized["environment"] = dict(environment)
+    if "evidence_ref" in data:
+        normalized["evidence_ref"] = _text(
+            data["evidence_ref"], "domain evaluation.provenance.evidence_ref"
+        )
+    return normalized
+
+
+def _validate_quality_findings(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, (list, tuple)):
+        raise ValidationError("domain evaluation.quality_findings must be a list")
+    normalized = []
+    for index, item in enumerate(value):
+        data = _mapping(item, f"domain evaluation.quality_findings[{index}]")
+        _no_unknown(
+            data,
+            frozenset({"id", "code", "status", "severity", "summary", "evidence_refs", "metrics"}),
+            f"domain evaluation.quality_findings[{index}]",
+        )
+        status = _text(data.get("status"), f"domain evaluation.quality_findings[{index}].status")
+        if status not in QUALITY_FINDING_STATUSES:
+            raise ValidationError(f"invalid quality finding status: {status!r}")
+        severity = _text(
+            data.get("severity"),
+            f"domain evaluation.quality_findings[{index}].severity",
+        )
+        if severity not in QUALITY_FINDING_SEVERITIES:
+            raise ValidationError(f"invalid quality finding severity: {severity!r}")
+        finding: dict[str, Any] = {
+            "id": check_id(data.get("id"), f"domain evaluation.quality_findings[{index}].id"),
+            "code": _text(data.get("code"), f"domain evaluation.quality_findings[{index}].code"),
+            "status": status,
+            "severity": severity,
+            "summary": _text(
+                data.get("summary"),
+                f"domain evaluation.quality_findings[{index}].summary",
+            ),
+        }
+        if "evidence_refs" in data:
+            refs_raw = data["evidence_refs"]
+            if not isinstance(refs_raw, (list, tuple)):
+                raise ValidationError(
+                    f"domain evaluation.quality_findings[{index}].evidence_refs must be a list"
+                )
+            finding["evidence_refs"] = [
+                _text(
+                    ref,
+                    f"domain evaluation.quality_findings[{index}].evidence_refs",
+                )
+                for ref in refs_raw
+            ]
+        if "metrics" in data:
+            metrics = _mapping(
+                data["metrics"], f"domain evaluation.quality_findings[{index}].metrics"
+            )
+            _canonical_check(metrics, f"domain evaluation.quality_findings[{index}].metrics")
+            finding["metrics"] = dict(metrics)
+        normalized.append(finding)
+    return normalized
+
+
+def validate_domain_evaluation(evaluation: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a structured domain evaluation payload at the contract boundary.
+
+    The adapter accepts normalized cross-repository findings plus explicit
+    failure and blocked states without importing any domain runtime.
+    """
+    data = _mapping(evaluation, "domain evaluation")
+    version = _text(data.get("contract_version"), "domain evaluation.contract_version")
+    if version not in SUPPORTED_DOMAIN_EVALUATION_CONTRACT_VERSIONS:
+        raise ValidationError(f"unsupported domain evaluation contract_version: {version!r}")
+    _no_unknown(data, _DOMAIN_EVALUATION_ALLOWED, "domain evaluation")
+    missing = sorted(_DOMAIN_EVALUATION_REQUIRED - set(data))
+    if missing:
+        raise ValidationError(f"domain evaluation missing required fields: {', '.join(missing)}")
+    status = _text(data["status"], "domain evaluation.status")
+    if status not in DOMAIN_EVALUATION_STATUSES:
+        raise ValidationError(f"invalid domain evaluation status: {status!r}")
+    normalized: dict[str, Any] = {
+        "contract_version": version,
+        "evaluation_id": check_id(data["evaluation_id"], "domain evaluation.evaluation_id"),
+        "status": status,
+        "subject": _validate_evaluation_subject(data["subject"]),
+        "provenance": _validate_evaluation_provenance(data["provenance"]),
+        "quality_findings": _validate_quality_findings(data["quality_findings"]),
+    }
+    if "failure" in data:
+        if status != "failed":
+            raise ValidationError("domain evaluation.failure is only valid when status is 'failed'")
+        failure = _mapping(data["failure"], "domain evaluation.failure")
+        _no_unknown(
+            failure,
+            frozenset({"code", "message", "retryable", "evidence_ref"}),
+            "domain evaluation.failure",
+        )
+        normalized_failure: dict[str, Any] = {
+            "code": _text(failure.get("code"), "domain evaluation.failure.code"),
+            "message": _text(failure.get("message"), "domain evaluation.failure.message"),
+        }
+        if "retryable" in failure:
+            normalized_failure["retryable"] = _validate_bool(
+                failure["retryable"], "domain evaluation.failure.retryable"
+            )
+        if "evidence_ref" in failure:
+            normalized_failure["evidence_ref"] = _text(
+                failure["evidence_ref"], "domain evaluation.failure.evidence_ref"
+            )
+        normalized["failure"] = normalized_failure
+    elif status == "failed":
+        raise ValidationError("domain evaluation with status 'failed' requires failure")
+    if "blocked" in data:
+        if status != "blocked":
+            raise ValidationError(
+                "domain evaluation.blocked is only valid when status is 'blocked'"
+            )
+        blocked = _mapping(data["blocked"], "domain evaluation.blocked")
+        _no_unknown(
+            blocked,
+            frozenset({"reasons", "human_required", "required_action", "evidence_ref"}),
+            "domain evaluation.blocked",
+        )
+        reasons_raw = blocked.get("reasons")
+        if not isinstance(reasons_raw, (list, tuple)) or not reasons_raw:
+            raise ValidationError("domain evaluation.blocked.reasons must be a non-empty list")
+        normalized_blocked: dict[str, Any] = {
+            "reasons": [
+                _text(reason, "domain evaluation.blocked.reasons") for reason in reasons_raw
+            ]
+        }
+        if "human_required" in blocked:
+            normalized_blocked["human_required"] = _validate_bool(
+                blocked["human_required"],
+                "domain evaluation.blocked.human_required",
+            )
+        if "required_action" in blocked:
+            normalized_blocked["required_action"] = _text(
+                blocked["required_action"],
+                "domain evaluation.blocked.required_action",
+            )
+        if "evidence_ref" in blocked:
+            normalized_blocked["evidence_ref"] = _text(
+                blocked["evidence_ref"], "domain evaluation.blocked.evidence_ref"
+            )
+        normalized["blocked"] = normalized_blocked
+    elif status == "blocked":
+        raise ValidationError("domain evaluation with status 'blocked' requires blocked")
+    if "generated_at" in data:
+        normalized["generated_at"] = _text(data["generated_at"], "domain evaluation.generated_at")
+    return normalized
+
+
+class DomainVerificationAdapter:
+    """Consume structured domain evaluation payloads without domain logic."""
+
+    name = "domain-evaluation"
+
+    def __init__(
+        self,
+        *,
+        supported_versions: Sequence[str] = tuple(
+            sorted(SUPPORTED_DOMAIN_EVALUATION_CONTRACT_VERSIONS)
+        ),
+    ) -> None:
+        values = _string_list(supported_versions, "supported_versions", non_empty=True)
+        if len(set(values)) != len(values):
+            raise ValidationError("supported_versions must not contain duplicates")
+        unknown = sorted(set(values) - SUPPORTED_DOMAIN_EVALUATION_CONTRACT_VERSIONS)
+        if unknown:
+            raise ValidationError(
+                f"unsupported domain evaluation contract_version: {', '.join(unknown)}"
+            )
+        self.supported_versions = frozenset(values)
+
+    def accept(self, evaluation: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate and normalize an evaluation payload for the harness."""
+        data = _mapping(evaluation, "domain evaluation")
+        version = _text(data.get("contract_version"), "domain evaluation.contract_version")
+        if version not in self.supported_versions:
+            raise ValidationError(f"unsupported domain evaluation contract_version: {version!r}")
+        return validate_domain_evaluation(data)
+
+
+def record_domain_verification(
+    store: Store,
+    principal: str,
+    evaluation: Mapping[str, Any],
+    *,
+    evaluation_id: str | None = None,
+    adapter: DomainVerificationAdapter | None = None,
+) -> dict[str, Any]:
+    """Persist an accepted structured evaluation through the adapter boundary."""
+    check_id(principal, "principal id")
+    accepted = (
+        adapter.accept(evaluation)
+        if adapter is not None
+        else validate_domain_evaluation(evaluation)
+    )
+    accepted_id = accepted["evaluation_id"]
+    if evaluation_id is None:
+        evaluation_id = accepted_id
+    else:
+        check_id(evaluation_id, "evaluation id")
+        if evaluation_id != accepted_id:
+            raise ValidationError("evaluation_id does not match domain evaluation.evaluation_id")
+    record = {
+        "id": evaluation_id,
+        "schema_version": SCHEMA_VERSION,
+        **accepted,
+    }
+    return store.put_record(principal, DOMAIN_VERIFICATIONS, evaluation_id, record)
 
 
 @dataclass(frozen=True)
