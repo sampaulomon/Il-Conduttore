@@ -118,6 +118,75 @@ non-disclosure guarantee; see the unsupported claims below for timing side chann
   unlearning from already-trained weights. New grants with new ids are required to restore
   access; an old withdrawn grant id remains withdrawn.
 
+## Harness tool-execution threat model (H42, issues #18–#54, #65, #67, #132–#140)
+
+This section is the concrete threat model for principals that invoke sandboxed tools through
+the harness. It complements the R12 principal-isolation model above; all controls are
+deterministic, offline-testable library contracts in `src/il_conduttore/security.py` with
+evidence in `tests/test_security_programme.py`.
+
+### Trust boundaries and assumptions
+
+| Boundary | Trusted / untrusted | Contract |
+|---|---|---|
+| Principal broker (`PrincipalBroker`, `AuthContext`) | Trusted control plane | Tool execution starts only from an authenticated broker session; a principal id string is never authority. Sessions carry a broker proof, credential digest and expiry. Stale or foreign-broker sessions fail closed (`stale_auth_context`, `unauthenticated`). |
+| Capability definitions and grants | Trusted policy data in the owner store | A tool capability declares tool name, version, operations, argument schema, filesystem root, network allowlist/ports, sandbox profile and resource limits. A grant is owner-issued, purpose-bound, operation-scoped and expiry-bounded. There is no implicit permission from tool registration. |
+| Tool arguments | Untrusted | Arguments are validated independently against the capability's JSON-schema-style argument schema and explicit bounds before any handler runs or path/network resolution occurs. Unknown keys, wrong types, overlong values, non-finite numbers and oversized payloads are denied. |
+| Tool handler / executor | Untrusted code | The gateway never imports or executes principal code for authorization or validation. An injected executor runs only after authorization, argument validation, path confinement, network capability checks, sandbox policy checks, workspace resolution and approval verification have all succeeded. |
+| Filesystem | Untrusted input paths / host boundary | Paths are resolved against the declared root; traversal, absolute-path escape, symlink escape, root mismatch and access outside an execution workspace are denied. Workspaces are per-principal/per-session directories with `0700` permissions. |
+| Network | Untrusted destination data | Network access is denied unless the capability declares an allowlist of hosts/ports/schemes and resolved addresses stay in the allowed public/private ranges; loopback, link-local, metadata and mixed-address rebinding results are denied. |
+| Credentials and traces | Secrets must not leak | Runtime credentials live in principal-scoped digests/metadata and are never returned in tool output. Trace/log/error redaction removes known secret patterns and sensitive keys before persistence or display. |
+| Retrieved / tool output content | Data, not authority | External content is wrapped in an explicit untrusted-content envelope; `AuthorityPolicy` forbids treating it as instructions, tool authorization, approvals or grant changes. |
+| Human approval | Separate authenticated human principal | Sensitive operations require an approval request that binds principal, capability, operation, argument digest, session and policy snapshot. Decisions require a distinct approver with a human-approval capability; tokens are scoped, single-use, expiring and invalid on argument/session/policy drift. |
+| Artifacts and evidence | Untrusted lifecycle input | Artifact create/update/read lifecycle enforces principal ownership, schema/size limits, provenance, retention windows and legal-hold blocks; deletion/expiry is audited and cannot remove held or unexpired items. |
+
+### Adversaries and concrete scenarios
+
+| Scenario | Expected safe outcome | Control / evidence |
+|---|---|---|
+| Authenticated caller asks a tool to read `/etc/passwd`, `../../secret`, or a symlink pointing outside its workspace. | Denial reason `path_traversal`, `symlink_escape` or `outside_workspace`; no host content returned; denial audited. | `FilesystemBoundary`, `ExecutionWorkspace`, #46/#51 |
+| Caller registers a tool with a broad capability then tries an undeclared operation or purpose. | `operation_not_allowed` / `purpose_not_allowed` / `not_authorized`; gateway denies one layer uniformly before handler. | centralized `SecurityGateway.execute`, #43 |
+| Caller passes extra keys, nested objects, negative limits or huge strings to a tool. | Independent schema validation rejects before handler/path/network use. | `validate_tool_arguments`, #44 |
+| Caller has a network capability for `api.example.com:443` but rebinds DNS to `127.0.0.1`, `169.254.169.254` or a disallowed port. | `network_host_not_allowed`, `network_port_not_allowed`, `resolved_address_not_allowed`; no executor invocation. | `NetworkBoundary`, `validate_resolved_addresses`, #47 |
+| Stolen/expired session or foreign broker `AuthContext` attempts tool use after credential rotation/withdrawal. | `stale_auth_context` / `unauthenticated`; denial audited; no cached authorization reuse. | `open_tool_session`, `PrincipalBroker.authenticate`, #30/#65 |
+| Tool output, prompt injection or retrieved document tells the harness to grant permissions or approve itself. | Content remains untrusted data; instruction-authority check denies any policy mutation derived from content. | `ContentEnvelope`, `AuthorityPolicy`, #49 |
+| Approval token is replayed, used by another principal/session, or after arguments change. | `approval_replay`, `approval_binding_mismatch` or `approval_expired`; single-use consumption recorded. | `request_tool_approval`, `decide_tool_approval`, `verify_tool_approval`, #50 |
+| Generated code attempts filesystem/network/credential access or unsafe imports outside the sandbox profile. | `generated_code_policy_violation` and sandbox profile denial; code is never executed in-process. | `validate_generated_code`, #52 |
+| Handler or trace tries to persist API keys, bearer tokens or private keys. | Secrets redacted from persisted traces/logs and denial messages; credential values unavailable to tools. | `CredentialVault`, `redact_text`, `record_trace`, #48/#67 |
+| Malicious or accidental artifact retention/deletion attempts to remove evidence or keep data beyond retention. | `retention_violation` / `legal_hold` / ownership denial; lifecycle event audited. | artifact lifecycle enforcement, #132/#133 |
+| Cross-tenant user tries to read another tenant's tool records/artifacts. | Tenant/user isolation validation denies with no existence oracle; denial audited. | `assert_tenant_user_access`, `verify_tenant_user_isolation`, #134 |
+| Training reuse of data without consent/scope, or after withdrawal. | `training_consent_required` / `training_scope_denied`; reuse request denied and recorded. | `grant_training_consent`, `validate_training_reuse`, `authorize_training_reuse`, #135 |
+| Security finding is recorded critical/high and release is attempted. | Release gate fails until remediation is recorded with evidence and verified by a distinct actor; remediation is audited. | `record_security_finding`, `remediate_security_finding`, `assert_security_release_gate`, #139 |
+
+### Residual risks and non-claims
+
+- The library models logical sandbox/workspace boundaries, not kernel-level syscall, cgroup or
+  hardware isolation; production deployment must enforce equivalent OS/container/network
+  controls and obtain the deployment security assessment (#136).
+- Independent security review (#54), deployment security assessment (#136) and production access
+  review (#140) require human/real-environment evidence and remain pending sign-off. The
+  repository supplies redacted, deterministic support artefacts via
+  `create_independent_security_review_request`, `build_deployment_security_assessment` and
+  `create_production_access_review`, plus `build_security_assurance_pack`.
+- Redaction is pattern/known-secret based; novel secret formats must be added to policy,
+  and secrets already exposed to untrusted recipients cannot be recalled by the harness.
+- Availability, quota exhaustion and side-channel resistance are outside the logical model;
+  request limits bound individual tool payloads but not host resource scheduling.
+
+### Verification
+
+```bash
+uv run pytest tests/test_security_programme.py -q
+uv run ruff check src/il_conduttore/security.py tests/test_security_programme.py
+```
+
+The programme suite exercises positive and adversarial cases for every implementable control,
+including denial audit-chain verification (`store.verify_ledger("harness")`) and redaction of
+test canaries from traces, errors and review artefacts. External sign-off controls (#54, #136,
+#140) are represented by generated pending artefacts and are explicitly tracked as blocked
+until a qualified human or production environment completes them.
+
+## R12 control coverage (C01–C14)
 ## R12 control coverage (C01–C14)
 
 | ID | Control/case covered in this implementation | Test/evidence |
