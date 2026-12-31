@@ -64,3 +64,63 @@ The recorded decision therefore chooses the non-training alternative (`non_train
 The tests cover recipe ancestry and resume compatibility, controlled experiment outcome
 classification, adaptation-decision spend guard, non-training alternatives and the
 vertical-slice investigation with its retained negative result and import boundary.
+
+# Web-interface integration programme (area Integration)
+
+The integration programme is implemented in `src/il_conduttore/integration.py` and
+composes the existing artifact, release and contract records into one user-facing
+workflow:
+
+1. **Intake and status** — approved participants with explicit task scopes submit a
+   validated design brief (`submit_design_brief`); queued, running, completed, failed and
+   cancelled states are recorded with history, structured failure classifications,
+   user guidance and cancellation details (`transition_task_status`, `cancel_task`,
+   `record_task_failure`, `task_outcome_report`).
+2. **Generated source and preview** — generated source files are retained as immutable
+   artifact-backed revisions (`collect_generated_source`), and browser previews are
+   exposed only across an isolated boundary with a distinct identity/origin, no
+   control-plane credentials, sandboxed read-only execution and restricted egress
+   (`evaluate_preview_isolation`, `integrate_browser_preview`).
+3. **Verification adapters** — injected functional, responsive and accessibility
+   adapters must cover every brief interaction, viewport dimension and accessibility
+   requirement and attach evidence; missing coverage is reported as an explicit failure
+   (`run_functional_verification`, `run_responsive_verification`,
+   `run_accessibility_verification`, `evaluate_revision`).
+4. **Bounded correction** — refinement is permitted only under explicit, active
+   authorization and stops at the lower of the brief and authorization attempt/cost
+   limits, producing a new immutable revision per applied correction
+   (`run_bounded_corrective_refinement`).
+5. **Delivery** — successful runs deliver source, isolated preview, explicit
+   per-verification status, refinement spend and an immutable delivery evidence artifact
+   (`deliver_final_source_and_evidence`, `run_application_workflow`). Failed runs deliver
+   nothing and report their failure or cancellation.
+6. **Cross-repository contracts** — model/harness/policy/renderer compatibility is
+   qualified against explicit version requirements, and an integrated release manifest
+   records immutable digests only for a qualified combination
+   (`qualify_contract_combination`, `publish_integrated_release_manifest`,
+   `verify_integrated_release_manifest`).
+7. **Audit, scenarios and comparison** — model-provider declarations are audited for
+   capabilities and credential boundaries and live qualification requires an approved
+   provider, authorized task list and an environment-variable credential
+   (`audit_model_provider_integration`, `qualify_model_provider_adapter`); representative
+   acceptance scenarios compare delivered evidence with declared expectations
+   (`register_acceptance_scenarios`, `evaluate_acceptance_scenario`); the
+   four-configuration harness independently quantifies model and orchestration main
+   effects with their interaction and resource usage
+   (`compare_four_execution_configurations`).
+8. **Operational readiness support** — rollback drills restore the recorded known-good
+   release through the release policy (`execute_rollback_drill`), and the G5/private-beta
+   readiness checklist records attributable human approvals and record-backed evidence
+   while never self-certifying the gate (`record_human_approval`,
+   `evaluate_g5_readiness`).
+
+## Verification
+
+`uv run pytest -q tests/test_integration_programme.py`
+
+The tests exercise the complete workflow with deterministic injected adapters: no
+network, model download, browser launch or local generation is performed. Live provider
+qualification, real preview browser runs, real workflow qualification runs
+(#108–#111), the deployment rollback drill (#113), the private-beta readiness review
+(#114) and the human-gated G5 decision (#4) require authorized infrastructure or human
+approval; the repository support above stops short of claiming those real executions.
