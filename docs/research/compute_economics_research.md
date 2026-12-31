@@ -211,6 +211,6 @@ No T4/L4 hourly Colab rate, guaranteed allocation, proxy entitlement, installed 
 
 - https://colab.research.google.com/signup — authenticated, owner-applicable plan terms and compute-unit purchase pricing, without credentials or personal identifiers.
 - `site:research.google.com/colaboratory "compute units" "T4" "L4" consumption` — first-party accelerator-specific unit accounting, if published.
-- the private upstream repository — H20's actual metering contract and verification requirements.
-- the private upstream repository — H21's actual execution and evidence contract.
+- Il-Divino — H20's actual metering contract and verification requirements.
+- Il-Divino — H21's actual execution and evidence contract.
 - `dfd4595:docs/experiments/quantization_scaling_matrix.json` — existing profile identifiers and artifact fields for H39 integration.

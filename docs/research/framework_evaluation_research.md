@@ -201,9 +201,9 @@ All sources linked inline in the framework matrix and claim audit were fetched o
 
 ## Retrieval requests
 
-- Original design-review bibliography referenced by #111: obtain the exact source document or citation list from the owner of the private upstream repository
+- Original design-review bibliography referenced by #111: obtain the exact source document or citation list from the owner of Il-Divino
 - https://api.github.com/repos/pytorch/pytorch/contents/LICENSE?ref=v2.16.0 — complete licence text for the evaluated PyTorch release.
 - https://raw.githubusercontent.com/apache/parquet-format/apache-parquet-format-2.14.0/LICENSE — release-specific format licence.
 - https://www.w3.org/copyright/software-license/ — applicable software-component licence.
-- the private upstream repository — reconcile the proposed authoritative boundary with the complete H04 specification.
-- the private upstream repository and the private upstream repository — reconcile proposed provenance and execution requirements with H07/H08.
+- Il-Divino — reconcile the proposed authoritative boundary with the complete H04 specification.
+- Il-Divino and Il-Divino — reconcile proposed provenance and execution requirements with H07/H08.

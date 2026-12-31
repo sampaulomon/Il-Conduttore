@@ -1,0 +1,33 @@
+name: Bug report
+description: Report a defect in a contract, registry, adapter or test.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what occurred instead.
+      placeholder: A minimal reproduction, such as a failing test or short script, is ideal.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Release (for example 0.1.0) or the commit hash you ran.
+    validations:
+      required: true
+  - type: textarea
+    id: contract
+    attributes:
+      label: Affected contract or module
+      description: Which record, guarantee or module is involved, and what the documented behaviour is.
+      placeholder: "docs/ARCHITECTURE.md says ...; src/il_conduttore/<module>.py does ..."
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I am willing to open a pull request for a fix.
+          required: false

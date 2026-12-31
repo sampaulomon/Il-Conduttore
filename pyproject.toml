@@ -5,6 +5,13 @@ description = "Principal-independent research harness."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
+keywords = ["research-harness", "reproducibility", "provenance", "evaluation", "ml-infrastructure"]
+classifiers = [
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 
 [dependency-groups]
 dev = [
