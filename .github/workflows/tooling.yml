@@ -1,0 +1,60 @@
+name: Tooling
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-verify:
+    name: Pull-request verification (#149)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --python 3.12 --group dev
+      - name: PR verification (lint, format, tests, CI checks)
+        run: uv run python scripts/ci/pr_verify.py
+      - name: Record harness test baseline (#15)
+        run: uv run python scripts/ci/baseline.py --output artifacts/ci-baseline.json
+      - name: Upload baseline record
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-baseline
+          path: artifacts/ci-baseline.json
+          if-no-files-found: error
+
+  release-gates:
+    name: Release gates (dry-run)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --python 3.12 --group dev
+      - name: Contract compatibility matrix (#157)
+        run: uv run python scripts/ci/contract_matrix.py --output artifacts/contract-matrix.json
+      - name: Staging qualification (dry-run) (#159)
+        run: uv run python scripts/ci/staging_qualification.py --dry-run
+      - name: Rollback qualification (#160)
+        run: uv run python scripts/ci/rollback_qualification.py
+      - name: Promotion without approval must fail (#161)
+        run: |
+          if uv run python scripts/ci/promotion.py; then
+            echo "promotion without approval unexpectedly succeeded" >&2
+            exit 1
+          fi
+      - name: Upload contract matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: contract-matrix
+          path: artifacts/contract-matrix.json
+          if-no-files-found: error
