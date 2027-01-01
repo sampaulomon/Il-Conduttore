@@ -1,4 +1,4 @@
-# Il Divino visual hierarchy vertical slice (H29, #136)
+# Il Divino visual hierarchy vertical slice (H29)
 
 Status: contract and deterministic fixture pipeline complete; no real model training or
 benchmark has been executed (`training_executed=false`). The training recipe is a
@@ -108,11 +108,16 @@ workflow:
    four-configuration harness independently quantifies model and orchestration main
    effects with their interaction and resource usage
    (`compare_four_execution_configurations`).
-8. **Operational readiness support** — rollback drills restore the recorded known-good
-   release through the release policy (`execute_rollback_drill`), and the G5/private-beta
-   readiness checklist records attributable human approvals and record-backed evidence
-   while never self-certifying the gate (`record_human_approval`,
-   `evaluate_g5_readiness`).
+8. **Operational and qualification readiness support** — rollback drills restore the
+   recorded known-good release through the release policy (`execute_rollback_drill`);
+   the G5/private-beta readiness checklist records attributable human approvals and
+   record-backed evidence while never self-certifying the gate (`record_human_approval`,
+   `evaluate_g5_readiness`); and read-only readiness evaluators assemble G4 harness
+   readiness, workflow qualification readiness (#110–#113) and web-interface principal
+   readiness (#75) without self-certifying (`evaluate_g4_readiness`,
+   `evaluate_workflow_qualification_readiness`,
+   `evaluate_web_interface_principal_readiness`). Human gates H02 (product scope),
+   H05 (provider credentials) and H09 (training budget) remain pending.
 
 ## Verification
 
@@ -120,7 +125,8 @@ workflow:
 
 The tests exercise the complete workflow with deterministic injected adapters: no
 network, model download, browser launch or local generation is performed. Live provider
-qualification, real preview browser runs, real workflow qualification runs
-(#108–#111), the deployment rollback drill (#113), the private-beta readiness review
-(#114) and the human-gated G5 decision (#4) require authorized infrastructure or human
-approval; the repository support above stops short of claiming those real executions.
+qualification (#72), real preview browser runs, real workflow qualification runs
+(#110–#113), the web-interface principal (#75), the deployment rollback drill, the G4
+harness gate (#6), the private-beta readiness review and the human-gated G5 decision
+require authorized infrastructure or human approval; real executions and approvals are
+not recorded, and the repository support above stops short of claiming them.

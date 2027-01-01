@@ -21,6 +21,7 @@ from il_conduttore.core import (
     Store,
     ValidationError,
 )
+from il_conduttore.principals import web_interface_manifest_draft
 
 PID = "demo"
 ALICE = "alice"
@@ -1966,3 +1967,293 @@ def test_g5_private_beta_readiness_never_self_certifies(store):
             evidence_refs=missing_evidence,
             approval_ids=approval_ids,
         )
+
+
+def test_g4_readiness_never_self_certifies(store, monkeypatch):
+    monkeypatch.setenv("IL_CONDUTTORE_TEST_PROVIDER_TOKEN", "test-value")
+    tasks = [{"task_id": "prov-task-1", "prompt": "return ok"}]
+    auth = {
+        "approved_by": "ml-lead",
+        "credential_env": "env:IL_CONDUTTORE_TEST_PROVIDER_TOKEN",
+        "max_calls": 2,
+        "approved_tasks": ["prov-task-1"],
+    }
+
+    def passed_adapter(request):
+        return {"status": "completed", "output": "ok", "latency_s": 0.4, "tokens": 12}
+
+    def failed_adapter(request):
+        return {"status": "failed", "output": "ignored", "latency_s": 0.1, "tokens": 1}
+
+    passed_qualification = ig.qualify_model_provider_adapter(
+        store,
+        PID,
+        qualification_id="g4-qual-passed",
+        provider=_provider(),
+        adapter=passed_adapter,
+        tasks=tasks,
+        authorization=auth,
+    )
+    failed_qualification = ig.qualify_model_provider_adapter(
+        store,
+        PID,
+        qualification_id="g4-qual-failed",
+        provider=_provider(),
+        adapter=failed_adapter,
+        tasks=tasks,
+        authorization=auth,
+    )
+    evidence_refs = {criterion: [f"g4-evidence-{criterion}"] for criterion in ig.G4_CRITERIA}
+    evidence_refs["real_provider_integration_qualified"] = [
+        passed_qualification["qualification_id"]
+    ]
+    approval_ids = []
+    for index, dependency in enumerate(ig.G4_REQUIRED_APPROVALS):
+        approval = ig.record_human_approval(
+            store,
+            PID,
+            approval_id=f"g4-approval-{index}",
+            dependency_id=dependency,
+            approver="programme-owner",
+            role="accountable-owner",
+            scope="G4 harness qualification",
+            evidence_refs=[f"g4-approval-evidence-{index}"],
+        )
+        approval_ids.append(approval["approval_id"])
+
+    evaluation = ig.evaluate_g4_readiness(
+        store,
+        PID,
+        evaluation_id="g4-1",
+        evidence_refs=evidence_refs,
+        approval_ids=approval_ids,
+    )
+    assert evaluation["ready_for_human_decision"] is True
+    assert evaluation["passed"] is False
+    assert evaluation["gate"] == "G4"
+    assert evaluation["problems"] == []
+    assert evaluation["missing_approvals"] == []
+    assert evaluation["criteria"]["real_provider_integration_qualified"]["satisfied"] is True
+    assert ig.get_g4_readiness(store, PID, "g4-1") == evaluation
+
+    missing_approval = ig.evaluate_g4_readiness(
+        store,
+        PID,
+        evaluation_id="g4-2",
+        evidence_refs=evidence_refs,
+        approval_ids=approval_ids[:-1],
+    )
+    assert missing_approval["ready_for_human_decision"] is False
+    assert missing_approval["missing_approvals"] == ["H22"]
+    assert "missing_human_approval:H22" in missing_approval["problems"]
+
+    rejected_approval = ig.record_human_approval(
+        store,
+        PID,
+        approval_id="g4-approval-rejected",
+        dependency_id="H22",
+        approver="programme-owner",
+        role="accountable-owner",
+        scope="G4 harness qualification",
+        evidence_refs=["g4-rejection-evidence"],
+        approved=False,
+    )
+    rejected = ig.evaluate_g4_readiness(
+        store,
+        PID,
+        evaluation_id="g4-3",
+        evidence_refs=evidence_refs,
+        approval_ids=[*approval_ids[:-1], rejected_approval["approval_id"]],
+    )
+    assert rejected["ready_for_human_decision"] is False
+    assert "approval_not_approved:g4-approval-rejected" in rejected["problems"]
+
+    failed_evidence = {
+        **evidence_refs,
+        "real_provider_integration_qualified": [failed_qualification["qualification_id"]],
+    }
+    failed = ig.evaluate_g4_readiness(
+        store,
+        PID,
+        evaluation_id="g4-4",
+        evidence_refs=failed_evidence,
+        approval_ids=approval_ids,
+    )
+    assert failed["ready_for_human_decision"] is False
+    assert failed["criteria"]["real_provider_integration_qualified"]["satisfied"] is False
+    assert (
+        "real_provider_integration_qualified:g4-qual-failed:not_passed"
+        in failed["criteria"]["real_provider_integration_qualified"]["problems"]
+    )
+
+    missing_evidence = dict(evidence_refs)
+    del missing_evidence["security_review_completed"]
+    with pytest.raises(ValidationError):
+        ig.evaluate_g4_readiness(
+            store,
+            PID,
+            evaluation_id="g4-incomplete",
+            evidence_refs=missing_evidence,
+            approval_ids=approval_ids,
+        )
+
+
+def test_workflow_qualification_readiness_requires_comparison_and_h09(store):
+    delivery = _run_workflow(store, "task-wq")["delivery"]
+    cells = {
+        "direct_original": (5, None),
+        "direct_trained": (7, None),
+        "harness_original": (6, None),
+        "harness_trained": (9, delivery["delivery_id"]),
+    }
+    outcome_ids = {}
+    for configuration, (passed, delivery_id) in cells.items():
+        outcome_id = f"wq-{configuration}"
+        _outcome(
+            store,
+            outcome_id=outcome_id,
+            configuration=configuration,
+            task_id="task-wq",
+            passed=passed,
+            cost=1.0,
+            delivery_id=delivery_id,
+        )
+        outcome_ids[configuration] = [outcome_id]
+    comparison = ig.compare_four_execution_configurations(
+        store, PID, comparison_id="cmp-wq", outcome_ids=outcome_ids
+    )
+    approval = ig.record_human_approval(
+        store,
+        PID,
+        approval_id="wq-h09",
+        dependency_id="H09",
+        approver="programme-owner",
+        role="accountable-owner",
+        scope="workflow qualification",
+        evidence_refs=["wq-evidence"],
+    )
+    rejected_approval = ig.record_human_approval(
+        store,
+        PID,
+        approval_id="wq-h09-rejected",
+        dependency_id="H09",
+        approver="programme-owner",
+        role="accountable-owner",
+        scope="workflow qualification",
+        evidence_refs=["wq-rejection-evidence"],
+        approved=False,
+    )
+
+    evaluation = ig.evaluate_workflow_qualification_readiness(
+        store,
+        PID,
+        evaluation_id="wq-1",
+        comparison_id="cmp-wq",
+        approval_ids=[approval["approval_id"]],
+    )
+    assert evaluation["ready_for_human_decision"] is True
+    assert evaluation["passed"] is False
+    assert evaluation["gate"] == "G5"
+    assert evaluation["programme_items"] == ["INT-534", "INT-535", "INT-536", "INT-537"]
+    assert evaluation["comparison_id"] == "cmp-wq"
+    assert evaluation["score_summary"] == comparison["score_summary"]
+    assert evaluation["resources_by_configuration"] == comparison["resources_by_configuration"]
+    assert set(evaluation["criteria"]) == set(ig.WORKFLOW_QUALIFICATION_CRITERIA)
+    for criterion in ig.WORKFLOW_QUALIFICATION_CRITERIA:
+        assert evaluation["criteria"][criterion]["satisfied"] is True
+        assert evaluation["criteria"][criterion]["problems"] == []
+    assert evaluation["criteria"]["direct_original_baseline_recorded"]["outcome_ids"] == [
+        "wq-direct_original"
+    ]
+    assert evaluation["criteria"]["direct_original_baseline_recorded"]["evidence_refs"] == [
+        "ev-wq-direct_original"
+    ]
+    assert ig.get_workflow_qualification_readiness(store, PID, "wq-1") == evaluation
+
+    missing_h09 = ig.evaluate_workflow_qualification_readiness(
+        store,
+        PID,
+        evaluation_id="wq-2",
+        comparison_id="cmp-wq",
+        approval_ids=[],
+    )
+    assert missing_h09["ready_for_human_decision"] is False
+    assert missing_h09["missing_approvals"] == ["H09"]
+    assert "missing_human_approval:H09" in missing_h09["problems"]
+
+    rejected = ig.evaluate_workflow_qualification_readiness(
+        store,
+        PID,
+        evaluation_id="wq-3",
+        comparison_id="cmp-wq",
+        approval_ids=[rejected_approval["approval_id"]],
+    )
+    assert rejected["ready_for_human_decision"] is False
+    assert "approval_not_approved:wq-h09-rejected" in rejected["problems"]
+
+    with pytest.raises(NotFound):
+        ig.evaluate_workflow_qualification_readiness(
+            store,
+            PID,
+            evaluation_id="wq-missing",
+            comparison_id="cmp-absent",
+            approval_ids=[],
+        )
+
+
+def test_web_interface_principal_readiness_requires_manifest_and_h02(store):
+    evaluation = ig.evaluate_web_interface_principal_readiness(
+        store, PID, evaluation_id="web-1", approval_ids=[]
+    )
+    assert evaluation["ready_for_human_decision"] is False
+    assert evaluation["passed"] is False
+    assert evaluation["gate"] == "G5"
+    assert evaluation["principal_id"] == "web_interface"
+    assert evaluation["programme_items"] == ["CON-502"]
+    assert evaluation["missing_approvals"] == ["H02"]
+    assert "missing_human_approval:H02" in evaluation["problems"]
+    assert evaluation["manifest_version"] == "0.1.0"
+    assert evaluation["manifest_digest"].startswith("sha256:")
+    for criterion in ig.WEB_INTERFACE_CRITERIA:
+        assert evaluation["criteria"][criterion]["satisfied"] is True
+    assert ig.get_web_interface_principal_readiness(store, PID, "web-1") == evaluation
+
+    approval = ig.record_human_approval(
+        store,
+        PID,
+        approval_id="web-h02",
+        dependency_id="H02",
+        approver="programme-owner",
+        role="accountable-owner",
+        scope="web-interface principal",
+        evidence_refs=["web-h02-evidence"],
+    )
+    ready = ig.evaluate_web_interface_principal_readiness(
+        store, PID, evaluation_id="web-2", approval_ids=[approval["approval_id"]]
+    )
+    assert ready["ready_for_human_decision"] is True
+    assert ready["passed"] is False
+    assert ready["missing_approvals"] == []
+
+    invalid_manifest = web_interface_manifest_draft()
+    del invalid_manifest["capabilities"]
+    with pytest.raises(ValidationError):
+        ig.evaluate_web_interface_principal_readiness(
+            store,
+            PID,
+            evaluation_id="web-invalid",
+            approval_ids=[approval["approval_id"]],
+            manifest=invalid_manifest,
+        )
+
+    budget_removed = web_interface_manifest_draft()
+    budget_removed["operations"][0]["budget"] = {"max_bytes": 1024}
+    budget_evaluation = ig.evaluate_web_interface_principal_readiness(
+        store,
+        PID,
+        evaluation_id="web-3",
+        approval_ids=[approval["approval_id"]],
+        manifest=budget_removed,
+    )
+    assert budget_evaluation["criteria"]["operation_budgets_declared"]["satisfied"] is False
+    assert budget_evaluation["ready_for_human_decision"] is False

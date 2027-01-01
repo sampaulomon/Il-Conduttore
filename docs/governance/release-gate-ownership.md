@@ -11,7 +11,7 @@ human approvals are recorded.
 | Gate | Owner (role) | Human dependencies | Evidence required before pass |
 |---|---|---|---|
 | G1 — Engineering baseline acceptance | Technical owner | H01, H02, H03, H23 | Checklist in `gate-g1-checklist.md`; all child work packages GOV-101–GOV-110 and CON-101–CON-110 evidenced |
-| G4 — Harness qualification | Technical owner | See #70 dependencies (CON-408, CON-418, CON-430, CON-434, CON-436–CON-445) | Contract, safety, reliability and operational evidence retained (`harness-qualification-report.md`) |
+| G4 — Harness qualification | Technical owner | H05, H13, H17, H19, H22 (see #6) | Checklist in `gate-g4-checklist.md` and evidence in `harness-qualification-report.md`; gate decision still pending |
 | G5, G6 | Technical owner | As recorded on their epic issues | As recorded on their epic issues |
 
 ## Decision rules

@@ -41,6 +41,7 @@ from .core import (
     sha256_hex,
     utc_now,
 )
+from .principals import validate_manifest, web_interface_manifest_draft
 
 SCHEMA_VERSION = "1.0"
 
@@ -3406,4 +3407,460 @@ def evaluate_g5_readiness(
 
 
 def get_g5_readiness(store: Store, pid: str, evaluation_id: str) -> dict[str, Any]:
+    return store.get_record(pid, GATE_EVALUATION_KIND, check_id(evaluation_id, "evaluation id"))
+
+
+# -- G4 / workflow / web-interface readiness support (issues #6, #72, #75, #110) -*-
+G4_CRITERIA = (
+    "principal_independent_execution",
+    "unsupported_contracts_rejected",
+    "migration_security_semantics_preserved",
+    "tool_permissions_enforced_externally",
+    "cross_session_isolation_demonstrated",
+    "cancellation_and_timeout_tested",
+    "resource_budgets_enforced",
+    "duplicate_effects_prevented",
+    "restart_recovery_verified",
+    "context_restrictions_preserved",
+    "security_review_completed",
+    "real_provider_integration_qualified",
+)
+G4_REQUIRED_APPROVALS = ("H05", "H13", "H17", "H19", "H22")
+WORKFLOW_QUALIFICATION_CRITERIA = (
+    "direct_original_baseline_recorded",
+    "direct_trained_candidate_recorded",
+    "harness_original_contribution_measurable",
+    "harness_trained_integrated_outcomes_retained",
+)
+WORKFLOW_QUALIFICATION_REQUIRED_APPROVALS = ("H09",)
+WEB_INTERFACE_CRITERIA = (
+    "required_capabilities_declared",
+    "operation_budgets_declared",
+    "completion_conditions_declared",
+)
+WEB_INTERFACE_REQUIRED_APPROVALS = ("H02",)
+
+_WORKFLOW_QUALIFICATION_CONFIGURATIONS = {
+    "direct_original_baseline_recorded": "direct_original",
+    "direct_trained_candidate_recorded": "direct_trained",
+    "harness_original_contribution_measurable": "harness_original",
+    "harness_trained_integrated_outcomes_retained": "harness_trained",
+}
+
+
+def _collect_attributable_approvals(
+    store: Store,
+    pid: str,
+    approval_ids: Sequence[str],
+    required_dependencies: Sequence[str],
+    what: str,
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Load attributable human approvals and report rejected or missing dependencies."""
+    approvals: list[dict[str, Any]] = []
+    problems: list[str] = []
+    seen_dependencies: set[str] = set()
+    for approval_id in _require_refs(approval_ids, what, allow_empty=True):
+        approval = store.get_record(pid, APPROVAL_KIND, check_id(approval_id, "approval id"))
+        if not approval.get("approved"):
+            problems.append(f"approval_not_approved:{approval_id}")
+        approvals.append(approval)
+        seen_dependencies.add(approval["dependency_id"])
+    missing_dependencies = sorted(set(required_dependencies) - seen_dependencies)
+    for dependency in missing_dependencies:
+        problems.append(f"missing_human_approval:{dependency}")
+    return approvals, missing_dependencies, problems
+
+
+def _approval_summaries(approvals: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "approval_id": approval["approval_id"],
+            "dependency_id": approval["dependency_id"],
+            "approver": approval["approver"],
+            "role": approval["role"],
+        }
+        for approval in approvals
+    ]
+
+
+def evaluate_g4_readiness(
+    store: Store,
+    pid: str,
+    *,
+    evaluation_id: str,
+    evidence_refs: Mapping[str, Sequence[str]],
+    approval_ids: Sequence[str],
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """Assemble the G4 harness-qualification checklist from evidence and approvals."""
+    evaluation_id = check_id(evaluation_id, "gate evaluation id")
+    evidence = _require_mapping(evidence_refs, "G4 evidence_refs")
+    missing_criteria = sorted(set(G4_CRITERIA) - set(evidence))
+    if missing_criteria:
+        raise ValidationError(f"G4 evidence missing criteria: {missing_criteria}")
+    unexpected = sorted(set(evidence) - set(G4_CRITERIA))
+    if unexpected:
+        raise ValidationError(f"unknown G4 criteria: {unexpected}")
+    criteria_report: dict[str, dict[str, Any]] = {}
+    problems: list[str] = []
+    for criterion in G4_CRITERIA:
+        refs = _require_refs(evidence[criterion], f"G4 evidence {criterion}")
+        criterion_problems: list[str] = []
+        if criterion == "real_provider_integration_qualified":
+            resolved = False
+            for reference in refs:
+                try:
+                    qualification = get_provider_qualification(store, pid, reference)
+                except (NotFound, ValidationError):
+                    continue
+                resolved = True
+                if qualification.get("status") != "passed":
+                    criterion_problems.append(f"{criterion}:{reference}:not_passed")
+            if not resolved:
+                criterion_problems.append(f"{criterion}:no_qualification_record")
+        problems.extend(criterion_problems)
+        criteria_report[criterion] = {
+            "evidence_refs": refs,
+            "satisfied": not criterion_problems,
+            "problems": criterion_problems,
+        }
+    approvals, missing_approvals, approval_problems = _collect_attributable_approvals(
+        store, pid, approval_ids, G4_REQUIRED_APPROVALS, "G4 approval_ids"
+    )
+    problems.extend(approval_problems)
+    ready = not problems and not missing_criteria
+    timestamp = created_at or utc_now()
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "evaluation_id": evaluation_id,
+        "criteria": criteria_report,
+        "approvals": _approval_summaries(approvals),
+        "missing_approvals": missing_approvals,
+        "missing_criteria": missing_criteria,
+        "problems": problems,
+        "ready_for_human_decision": ready,
+        "passed": False,
+        "gate": "G4",
+        "created_at": timestamp,
+    }
+    stored = store.put_record(pid, GATE_EVALUATION_KIND, evaluation_id, record, immutable=True)
+    store.append_event(
+        pid,
+        "integration.g4_readiness_evaluated",
+        {
+            "evaluation_id": evaluation_id,
+            "ready_for_human_decision": ready,
+            "problem_count": len(problems),
+        },
+        timestamp=timestamp,
+    )
+    return stored
+
+
+def get_g4_readiness(store: Store, pid: str, evaluation_id: str) -> dict[str, Any]:
+    return store.get_record(pid, GATE_EVALUATION_KIND, check_id(evaluation_id, "evaluation id"))
+
+
+def _evaluate_workflow_qualification_criterion(
+    store: Store,
+    pid: str,
+    *,
+    criterion: str,
+    configuration: str,
+    comparison: Mapping[str, Any],
+    comparison_problems: Sequence[str],
+) -> dict[str, Any]:
+    problems = list(comparison_problems)
+    configurations = comparison.get("configurations", [])
+    if not isinstance(configurations, Sequence) or isinstance(configurations, (str, bytes)):
+        problems.append(f"{criterion}:invalid_comparison_configurations")
+    elif configuration not in configurations:
+        problems.append(f"{criterion}:comparison_missing_configuration")
+    outcome_ids_by_configuration = comparison.get("outcome_ids", {})
+    raw_ids = (
+        outcome_ids_by_configuration.get(configuration, [])
+        if isinstance(outcome_ids_by_configuration, Mapping)
+        else []
+    )
+    if isinstance(raw_ids, (str, bytes)) or not isinstance(raw_ids, Sequence):
+        outcome_ids: list[str] = []
+        problems.append(f"{criterion}:invalid_outcome_ids")
+    else:
+        outcome_ids = list(raw_ids)
+    if not outcome_ids:
+        problems.append(f"{criterion}:no_outcomes")
+    comparison_tasks = comparison.get("tasks", [])
+    if isinstance(comparison_tasks, (str, bytes)) or not isinstance(comparison_tasks, Sequence):
+        comparison_tasks = []
+    comparison_task_ids = set(comparison_tasks)
+    evidence_refs: set[str] = set()
+    observed_tasks: set[str] = set()
+    for outcome_id in outcome_ids:
+        try:
+            outcome = get_workflow_outcome(store, pid, outcome_id)
+        except (NotFound, ValidationError):
+            problems.append(f"{criterion}:{outcome_id}:outcome_not_found")
+            continue
+        if outcome.get("configuration") != configuration:
+            problems.append(f"{criterion}:{outcome_id}:configuration_mismatch")
+        task_id = outcome.get("task_id")
+        if isinstance(task_id, str):
+            observed_tasks.add(task_id)
+        if comparison_task_ids and task_id not in comparison_task_ids:
+            problems.append(f"{criterion}:{outcome_id}:task_not_in_comparison")
+        if configuration.startswith("direct_"):
+            if outcome.get("independent_of_harness") is not True:
+                problems.append(f"{criterion}:{outcome_id}:not_independent_of_harness")
+            if outcome.get("harness") is not None:
+                problems.append(f"{criterion}:{outcome_id}:unexpected_harness")
+        elif outcome.get("harness") is None:
+            problems.append(f"{criterion}:{outcome_id}:missing_harness")
+        if configuration == "harness_trained" and outcome.get("delivery_id") is None:
+            problems.append(f"{criterion}:{outcome_id}:missing_delivery")
+        for reference in outcome.get("evidence_refs", []):
+            if isinstance(reference, str):
+                evidence_refs.add(reference)
+    if comparison_task_ids and observed_tasks != comparison_task_ids:
+        problems.append(f"{criterion}:task_coverage_mismatch")
+    return {
+        "outcome_ids": outcome_ids,
+        "evidence_refs": sorted(evidence_refs),
+        "satisfied": not problems,
+        "problems": problems,
+    }
+
+
+def evaluate_workflow_qualification_readiness(
+    store: Store,
+    pid: str,
+    *,
+    evaluation_id: str,
+    comparison_id: str,
+    approval_ids: Sequence[str],
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """Assemble the workflow-qualification checklist from a four-cell comparison."""
+    evaluation_id = check_id(evaluation_id, "gate evaluation id")
+    comparison_id = check_id(comparison_id, "comparison id")
+    comparison = get_configuration_comparison(store, pid, comparison_id)
+    comparison_problems: list[str] = []
+    configurations = comparison.get("configurations", [])
+    if not isinstance(configurations, Sequence) or isinstance(configurations, (str, bytes)):
+        comparison_problems.append("comparison:invalid_configurations")
+    elif set(configurations) != set(FOUR_CONFIGURATIONS):
+        comparison_problems.append("comparison:configurations_mismatch")
+    if not comparison.get("tasks"):
+        comparison_problems.append("comparison:no_tasks")
+    outcome_ids_by_configuration = comparison.get("outcome_ids", {})
+    if not isinstance(outcome_ids_by_configuration, Mapping):
+        comparison_problems.append("comparison:invalid_outcome_ids")
+    else:
+        extra_configurations = sorted(set(outcome_ids_by_configuration) - set(FOUR_CONFIGURATIONS))
+        if extra_configurations:
+            comparison_problems.append(
+                f"comparison:unexpected_configurations:{extra_configurations}"
+            )
+    criteria_report: dict[str, dict[str, Any]] = {}
+    problems: list[str] = []
+    for criterion in WORKFLOW_QUALIFICATION_CRITERIA:
+        configuration = _WORKFLOW_QUALIFICATION_CONFIGURATIONS[criterion]
+        report = _evaluate_workflow_qualification_criterion(
+            store,
+            pid,
+            criterion=criterion,
+            configuration=configuration,
+            comparison=comparison,
+            comparison_problems=comparison_problems,
+        )
+        problems.extend(report["problems"])
+        criteria_report[criterion] = report
+    approvals, missing_approvals, approval_problems = _collect_attributable_approvals(
+        store,
+        pid,
+        approval_ids,
+        WORKFLOW_QUALIFICATION_REQUIRED_APPROVALS,
+        "workflow qualification approval_ids",
+    )
+    problems.extend(approval_problems)
+    ready = not problems
+    timestamp = created_at or utc_now()
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "evaluation_id": evaluation_id,
+        "comparison_id": comparison_id,
+        "criteria": criteria_report,
+        "approvals": _approval_summaries(approvals),
+        "missing_approvals": missing_approvals,
+        "problems": problems,
+        "ready_for_human_decision": ready,
+        "passed": False,
+        "gate": "G5",
+        "programme_items": ["INT-534", "INT-535", "INT-536", "INT-537"],
+        "score_summary": dict(comparison.get("score_summary", {})),
+        "resources_by_configuration": {
+            configuration: dict(resources)
+            for configuration, resources in comparison.get("resources_by_configuration", {}).items()
+        },
+        "created_at": timestamp,
+    }
+    stored = store.put_record(pid, GATE_EVALUATION_KIND, evaluation_id, record, immutable=True)
+    store.append_event(
+        pid,
+        "integration.workflow_qualification_evaluated",
+        {
+            "evaluation_id": evaluation_id,
+            "comparison_id": comparison_id,
+            "ready_for_human_decision": ready,
+            "problem_count": len(problems),
+        },
+        timestamp=timestamp,
+    )
+    return stored
+
+
+def get_workflow_qualification_readiness(
+    store: Store, pid: str, evaluation_id: str
+) -> dict[str, Any]:
+    return store.get_record(pid, GATE_EVALUATION_KIND, check_id(evaluation_id, "evaluation id"))
+
+
+def evaluate_web_interface_principal_readiness(
+    store: Store,
+    pid: str,
+    *,
+    evaluation_id: str,
+    approval_ids: Sequence[str],
+    manifest: Mapping[str, Any] | None = None,
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """Assemble the web-interface principal readiness checklist for human decision."""
+    evaluation_id = check_id(evaluation_id, "gate evaluation id")
+    selected = web_interface_manifest_draft() if manifest is None else manifest
+    validated = validate_manifest(selected, expected_principal="web_interface")
+    manifest_digest = digest_object(validated)
+    capabilities = {item["id"] for item in validated.get("capabilities", [])}
+    operations = validated.get("operations", [])
+    completion = validated.get("completion")
+    criteria_report: dict[str, dict[str, Any]] = {}
+    problems: list[str] = []
+
+    capability_problems = [
+        f"required_capabilities_declared:missing_capability:{capability}"
+        for capability in ("web-submission", "web-retrieval")
+        if capability not in capabilities
+    ]
+    criteria_report["required_capabilities_declared"] = {
+        "satisfied": not capability_problems,
+        "problems": capability_problems,
+    }
+    problems.extend(capability_problems)
+
+    budget_problems: list[str] = []
+    if not operations:
+        budget_problems.append("operation_budgets_declared:no_operations")
+    for operation in operations:
+        operation_id = operation.get("id", "?")
+        budget = operation.get("budget")
+        if not isinstance(budget, Mapping) or not budget:
+            budget_problems.append(f"operation_budgets_declared:{operation_id}:missing_budget")
+            continue
+        max_attempts = budget.get("max_attempts")
+        if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+            budget_problems.append(
+                f"operation_budgets_declared:{operation_id}:invalid_max_attempts"
+            )
+        max_runtime = budget.get("max_runtime_s")
+        if (
+            isinstance(max_runtime, bool)
+            or not isinstance(max_runtime, (int, float))
+            or not math.isfinite(max_runtime)
+            or max_runtime <= 0
+        ):
+            budget_problems.append(
+                f"operation_budgets_declared:{operation_id}:invalid_max_runtime_s"
+            )
+    criteria_report["operation_budgets_declared"] = {
+        "satisfied": not budget_problems,
+        "problems": budget_problems,
+    }
+    problems.extend(budget_problems)
+
+    completion_problems: list[str] = []
+    if not isinstance(completion, Mapping):
+        completion_problems.append("completion_conditions_declared:missing_completion")
+    else:
+        if not isinstance(completion.get("require_all"), bool):
+            completion_problems.append("completion_conditions_declared:invalid_require_all")
+        conditions = completion.get("conditions")
+        if (
+            isinstance(conditions, (str, bytes))
+            or not isinstance(conditions, Sequence)
+            or not conditions
+        ):
+            completion_problems.append("completion_conditions_declared:no_conditions")
+        else:
+            for index, condition in enumerate(conditions):
+                if not isinstance(condition, Mapping):
+                    completion_problems.append(
+                        f"completion_conditions_declared:condition_{index}:invalid"
+                    )
+                    continue
+                if not condition.get("id"):
+                    completion_problems.append(
+                        f"completion_conditions_declared:condition_{index}:missing_id"
+                    )
+                if not condition.get("kind"):
+                    completion_problems.append(
+                        f"completion_conditions_declared:condition_{index}:missing_kind"
+                    )
+    criteria_report["completion_conditions_declared"] = {
+        "satisfied": not completion_problems,
+        "problems": completion_problems,
+    }
+    problems.extend(completion_problems)
+
+    approvals, missing_approvals, approval_problems = _collect_attributable_approvals(
+        store,
+        pid,
+        approval_ids,
+        WEB_INTERFACE_REQUIRED_APPROVALS,
+        "web-interface approval_ids",
+    )
+    problems.extend(approval_problems)
+    ready = not problems
+    timestamp = created_at or utc_now()
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "evaluation_id": evaluation_id,
+        "principal_id": "web_interface",
+        "manifest_version": validated["identity"]["version"],
+        "manifest_digest": manifest_digest,
+        "criteria": criteria_report,
+        "approvals": _approval_summaries(approvals),
+        "missing_approvals": missing_approvals,
+        "problems": problems,
+        "ready_for_human_decision": ready,
+        "passed": False,
+        "gate": "G5",
+        "programme_items": ["CON-502"],
+        "created_at": timestamp,
+    }
+    stored = store.put_record(pid, GATE_EVALUATION_KIND, evaluation_id, record, immutable=True)
+    store.append_event(
+        pid,
+        "integration.web_interface_principal_evaluated",
+        {
+            "evaluation_id": evaluation_id,
+            "principal_id": "web_interface",
+            "ready_for_human_decision": ready,
+            "problem_count": len(problems),
+        },
+        timestamp=timestamp,
+    )
+    return stored
+
+
+def get_web_interface_principal_readiness(
+    store: Store, pid: str, evaluation_id: str
+) -> dict[str, Any]:
     return store.get_record(pid, GATE_EVALUATION_KIND, check_id(evaluation_id, "evaluation id"))

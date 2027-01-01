@@ -27,7 +27,9 @@ programme and may not resolve publicly.
 | [risk-register.md](risk-register.md) | GOV-109 / #13 | — | Published (no human dependency) |
 | [change-and-release-approval.md](change-and-release-approval.md) | GOV-110 / #14 | H02 | Draft — pending approval |
 | [gate-g1-checklist.md](gate-g1-checklist.md) | G1 / #1 | H01, H02, H03, H23 | Checklist recorded — decision pending |
-| [harness-qualification-report.md](harness-qualification-report.md) | CON-446 / #70 | — | Interim — G4 evidence not yet retained |
+| [gate-g4-checklist.md](gate-g4-checklist.md) | G4 / #6 | H05, H13, H17, H19, H22 | Checklist recorded — decision pending |
+| [harness-qualification-report.md](harness-qualification-report.md) | CON-446 / #73 | — | Interim — G4 evidence not yet retained |
+| [workflow-qualification-report.md](workflow-qualification-report.md) | INT-534–INT-537 / #110–#113 | H09 | Pending — real outcomes not recorded |
 | [production-release-candidate.md](production-release-candidate.md) | INT-629 / #145 | H20 | Not ready — go/no-go pending |
 | [retention-and-deletion-policy.md](retention-and-deletion-policy.md) | INT-618 / #134 | H17 | Draft — pending approval |
 
