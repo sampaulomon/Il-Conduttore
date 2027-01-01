@@ -49,6 +49,14 @@ records), and appends a `workflow_stage_run` ledger event. A non-zero exit code
 is recorded as a failed run with extra output metadata. Retired stages cannot be
 run again.
 
+Annotation concurrency is controlled by the annotate workflow's CLI options:
+`--workers N` sets initial workers, `--worker-control-file PATH` (or
+`IL_DIVINO_JUDGE_WORKERS_FILE`) selects the live control file, and
+`--set-workers N` writes a new target for an active run. The default control file
+is `data/interim/annotate_workers.txt`; pass these options through `args=...`
+when invoking `run_stage` and see the annotate documentation for the live
+increase semantics.
+
 ## Baseline regression verification
 
 To verify the wrapper introduced no functional regression, record the H03
