@@ -1,5 +1,9 @@
 # Compatibility and Release Policy
 
+Status: compatibility and release policy for the principal-independent harness; the module
+references and supported contract matrix below name the contracts enforced by
+`src/il_conduttore/`.
+
 This document defines how versions, compatibility, controlled adoption, rollback,
 capabilities, and continuous improvements are managed in the harness.
 

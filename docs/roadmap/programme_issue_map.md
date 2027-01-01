@@ -1,9 +1,15 @@
 # Il-Conduttore — Programme Issue Map
 
+> **Archive note:** this map is preserved from the private phase of the 1 January 2027
+> implementation programme. Programme identifiers come from the private-phase programme;
+> issue numbers and board references are historical and no longer linked. The mapping
+> below is kept intact.
+
 Mapping of every Il-Conduttore-scoped item in the [1 January 2027 implementation programme](../assessments/2027-01-01_implementation_programme.md) to its GitHub issue and project board entry. Source wording, acceptance criteria and dependencies are reproduced in each issue body; where the programme and the repository differ, the repository and project board are authoritative.
 
-- **Repository:** `Il-Conduttore` (private, default branch `master`)
-- **Project board:** Il Conduttore — harness board (private)
+- **Repository:** `Il-Conduttore` (default branch `master`); the repository was
+  private when this map was generated.
+- **Project board:** Il Conduttore — harness board; it was private during the programme.
 - **Master plan:** [`docs/MASTER_PLAN.md`](../MASTER_PLAN.md)
 - **Assessment:** [`docs/assessments/2027-01-01_independent_assessment.md`](../assessments/2027-01-01_independent_assessment.md)
 - **Generated:** 2027-01-01 from the programme tables and the created GitHub issues

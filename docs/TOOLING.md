@@ -1,5 +1,9 @@
 # Tooling: CI/QA programme (CON-702..708, INT-701..705)
 
+Status: CI/QA checks implemented under `scripts/ci/`. Gates that need a private
+environment or a human decision fail closed with exit code 2 (BLOCKED) until that input
+exists.
+
 Every check is a runnable script under `scripts/ci/`, invoked from
 `.github/workflows/tooling.yml` (and orchestrated for pull requests by
 `scripts/ci/pr_verify.py`).  Checks run against throwaway stores and

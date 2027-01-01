@@ -1,11 +1,18 @@
 # Governance
 
+Status: governance artefacts tracked per document in the table below; each status and
+human dependency applies per artefact, and a draft is not authoritative until its named
+human dependency approves it.
+
 Governance artefacts for Il-Conduttore, drafted against the 1 January 2027
 implementation programme (`docs/assessments/2027-01-01_implementation_programme.md`,
 §5.1 GOV-101–GOV-110) and the independent technical assessment
 (`docs/assessments/2027-01-01_independent_assessment.md`). Where a document says
 "DRAFT — pending approval", the named human dependency must approve it before it
 is authoritative; until then the programme wording is the only binding source.
+Statuses in the table are per-artefact, not directory-wide; programme IDs, issue numbers
+and board references are historical identifiers from the private-phase 1 January 2027
+programme and may not resolve publicly.
 
 | Document | Programme ID / issue | Human dependency | Status |
 |---|---|---|---|

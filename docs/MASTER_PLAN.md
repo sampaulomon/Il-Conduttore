@@ -1,12 +1,17 @@
 # Il-Conduttore — Master Plan
 
+Status: historical programme index for the 1 January 2027 independent technical assessment
+and implementation programme. Kept for provenance; it is non-normative and records the
+programme as it stood at that date, not the repository's current state.
+
 Programme index for the Il-Conduttore half of the 1 January 2027 independent technical
 assessment and implementation programme. Repository documentation records architecture,
-decisions, acceptance criteria and release procedures; operational tracking stays on the
-GitHub project board.
+decisions, acceptance criteria and release procedures; operational tracking stayed on the
+GitHub project board during the programme.
 
-- **Board:** Il Conduttore — harness board (private)
-- **Repository:** `Il-Conduttore` (private, default branch `master`)
+- **Board:** Il Conduttore — harness board; it was private during the programme.
+- **Repository:** `Il-Conduttore` (default branch `master`); the programme ran
+  while the repository was private, and the repository is now public.
 - **Source documents:** [assessment](assessments/2027-01-01_independent_assessment.md) ·
   [implementation programme](assessments/2027-01-01_implementation_programme.md)
 - **Issue map:** [programme issue map](roadmap/programme_issue_map.md)
@@ -75,7 +80,8 @@ soon as they are known, not when the work reaches its final blocked step.
 
 ## Board, fields and labels
 
-The board is the Il Conduttore — harness board.
+The board is the Il Conduttore — harness board
+(private during the programme).
 
 | Field | Values |
 |---|---|

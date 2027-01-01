@@ -76,26 +76,64 @@ storage/identity contracts and the one-way import boundaries documented here.
 The harness is a set of small control-plane modules with one-way imports from
 domain-neutral contracts toward execution adapters:
 
-- `src/il_conduttore/core.py` — filesystem-backed records, digests, canonical
-  JSON, validation and authorization primitives. Imports only the standard library.
-- `src/il_conduttore/principals.py` — principal manifest contracts, onboarding,
-  capability enforcement, broker mediation, isolation audits and credential
-  verification. Depends on `core.py` and declares no domain logic.
-- `src/il_conduttore/models.py` — model identity, runtime compatibility,
-  capability validation, model artifact contracts, inference adapters, domain
-  evaluation adapter contracts and domain verification records. Depends on `core.py`.
-- `src/il_conduttore/execution.py` — sandboxed execution and worker lifecycle
-  adapters. Depends on `core.py`.
-- `src/il_conduttore/capability.py` — versioned capability definitions, links,
-  changes and deprecation chains.
-- `src/il_conduttore/pipeline.py` — pipeline and evaluation orchestration.
+### Core and control-plane contracts
+
+- `src/il_conduttore/__init__.py` — package facade re-exporting the `core.py`
+  primitives (`Harness`, `Store`, errors, canonical JSON and digest helpers). Imports
+  `core.py` only.
+- `src/il_conduttore/core.py` — filesystem-backed records, canonical JSON, digests,
+  identity validation, ledger and authorization primitives. Imports only the standard
+  library.
+- `src/il_conduttore/principals.py` — versioned principal manifests, deny-by-default
+  authorization, broker mediation, onboarding, credential verification and isolation
+  audits. Imports `core.py`; declares no domain logic.
+- `src/il_conduttore/artifacts.py` — immutable artifact identity, typed fingerprinting,
+  provenance and reuse decisions. Imports `core.py`.
+- `src/il_conduttore/baseline.py` — repeatable Il Divino workflow baselines, tolerance
+  categories and interruption, timeout and cancellation failure probes. Imports
+  `core.py`.
+- `src/il_conduttore/capability.py` — versioned capability definitions, links, changes
+  and deprecation chains. Imports `core.py`.
+- `src/il_conduttore/data.py` — data engineering contracts: extraction, governed data
+  domains and eligibility, modulation, quality and contamination, synthetic-data
+  governance and dataset contribution. Imports `core.py`.
+- `src/il_conduttore/deployment.py` — deployment contracts: serving templates,
+  capacity, failure handling, immutable release and rollback validation, observability
+  configuration. Imports `core.py`.
+- `src/il_conduttore/evaluation.py` — evaluation, comparison, regression and
+  evaluator-calibration contracts. Imports `core.py`.
+- `src/il_conduttore/models.py` — model discovery, qualification, inference adapters,
+  model artifact contracts, domain evaluation adapter contracts and domain verification
+  records. Imports `core.py`.
+- `src/il_conduttore/migration.py` — versioned workflow stage adapters, baseline
+  regression verification, historical manifest preservation, migration authority bounds
+  and consumer retirement. Imports `core.py`; its adapter contracts for `il_divino` are
+  declared as data, and the harness does not import an external domain runtime.
 - `src/il_conduttore/release.py` — release verification, controlled adoption,
-  rollback and continuous improvement compatibility.
-- `src/il_conduttore/migration.py` — versioned workflow stage adapters,
-  baseline regression verification, historical manifest preservation and
-  migration authority bounds. Depends on `core.py` and `models.py`.
-- `src/il_conduttore/migration.py` adapter contracts for `il_divino` are
-  declared as data; the harness does not import an external domain runtime.
+  suspension, rollback and continuous improvement compatibility. Imports `core.py`.
+- `src/il_conduttore/research.py` — research programmes, evidence, ontologies,
+  decisions, transfer and replication. Imports `core.py`.
+- `src/il_conduttore/security.py` — tool-execution security control plane: tool
+  capability authorization, argument validation, filesystem, network and credential
+  boundaries, approval tokens and redaction. Imports `core.py` and `principals.py`, and
+  lazily `artifacts.py`.
+- `src/il_conduttore/training.py` — training, controlled-experiment, adaptation-decision
+  and vertical-slice contracts. Imports `core.py`.
+
+### Execution-plane contracts and adapters
+
+- `src/il_conduttore/execution.py` — execution manifests, metering, compute-economics
+  contracts, simulated execution, lifecycle state machine and placement adapters.
+  Imports `core.py` and `artifacts.py`.
+- `src/il_conduttore/pipeline.py` — declarative, resumable pipelines and immutable
+  experiment and run specifications. Imports `core.py`, `artifacts.py` and
+  `execution.py`.
+- `src/il_conduttore/observability.py` — runtime observability: trace correlation,
+  resource usage, lifecycle, persistence and observability audits, and authoritative
+  context. Imports `core.py` and `execution.py`.
+- `src/il_conduttore/integration.py` — integration programme composing release and
+  artifact contracts into the web-interface application workflow and cross-repository
+  adapters. Imports `core.py`, `artifacts.py` and `release.py`.
 
 Principal manifests are the boundary contract between the control plane and a
 principal. `validate_manifest` maps every manifest into required fields,

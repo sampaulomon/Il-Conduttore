@@ -1,5 +1,8 @@
 # Workflow Migration to Harness Stages
 
+Status: implemented migration adapters for existing Il Divino workflows; the harness wraps
+the original workflow modules as stage specifications without modifying them.
+
 Existing Il Divino workflows remain implemented by their original
 `ildivino.<workflow>` modules. `src/il_conduttore/migration.py` wraps them as
 harness stage specifications and adapters without changing their behaviour.

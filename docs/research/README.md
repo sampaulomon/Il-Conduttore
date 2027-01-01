@@ -1,5 +1,8 @@
 # Harness research notes
 
+Status: research evidence retrieved 2026-12-30 against the originating project snapshot
+`dfd4595`. These notes do not change contracts and are not normative.
+
 Research notes for the principal-independent research and model-development harness (#109).
 Each note covers one research question (R01–R12) and records a decision, evidence, limitations and the plan changes it implies.
 These notes do not change contracts; implementation work packages cite them as research evidence.
@@ -7,7 +10,8 @@ Retrieved 2026-12-30 against the originating project snapshot `dfd4595`.
 
 Issue numbers (`#110`), work-package codes (`H01`, `R01`) and the snapshot commit are
 identifiers from the originating project's private tracker at the time of the research.
-They are kept for traceability and do not link into this repository.
+They are kept for traceability only; they do not link into this repository, and issue or
+board references from that tracker may not resolve publicly.
 
 ## Index
 
