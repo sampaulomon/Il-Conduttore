@@ -6,10 +6,14 @@ Defaults to the shipped examples under deploy/. Exits non-zero on any failure.
 """
 
 from __future__ import annotations
-import json, sys
+
+import json
+import sys
 from pathlib import Path
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-from il_conduttore import deployment  # noqa: E402
+from il_conduttore import deployment
+
 
 def main(argv):
     paths = [Path(p) for p in argv[1:]] or [
