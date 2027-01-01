@@ -43,6 +43,7 @@ from il_conduttore.security import (
     enforce_artifact_retention,
     evaluate_artifact_retention,
     evaluate_security_release_gate,
+    get_artifact_legal_hold,
     get_security_finding,
     get_security_review,
     get_tool_capability,
@@ -56,11 +57,13 @@ from il_conduttore.security import (
     list_traces,
     mark_finding_in_progress,
     open_tool_session,
+    place_artifact_legal_hold,
     propose_retention_policy,
     record_security_finding,
     record_trace,
     redact_object,
     redact_text,
+    release_artifact_legal_hold,
     remediate_security_finding,
     render_untrusted_content,
     request_tool_approval,
@@ -896,6 +899,7 @@ def test_artifact_retention_policy_and_lifecycle_enforcement(store):
     )
     initial = evaluate_artifact_retention(store, "il_divino", "art-retention", now=T0)
     assert initial["state"] == "active"
+    assert initial["legal_hold"] is False
     with pytest.raises(ToolAccessDenied) as self_approval:
         approve_retention_policy(
             store,
@@ -924,15 +928,149 @@ def test_artifact_retention_policy_and_lifecycle_enforcement(store):
     report = enforce_artifact_retention(store, "il_divino", now=T2)
     assert report["enforced"] == ["art-retention"]
     assert report["expired"] == ["art-retention"]
+    assert report["held"] == []
     tombstoned = evaluate_artifact_retention(store, "il_divino", "art-retention", now=T2)
     assert tombstoned["state"] == "tombstoned"
     assert tombstoned["tombstoned"] is True
+    assert tombstoned["legal_hold"] is False
     assert enforce_artifact_retention(store, "il_divino", now=T2)["enforced"] == []
     reuse = check_artifact_reuse_controls(store, "il_divino", "art-retention", now=T2)
     assert "retention_expired" in reuse["reasons"]
     assert reuse["reusable"] is False
     with pytest.raises(ToolAccessDenied, match="retention_expired"):
         assert_artifact_reusable(store, "il_divino", "art-retention", now=T2)
+
+
+def test_artifact_legal_hold_redaction_conflict_and_release(store):
+    registry = ArtifactRegistry(store, "il_divino")
+    registry.create(
+        "art-legal",
+        owner="il_divino",
+        artifact_type="evidence",
+        data=b"legal hold evidence",
+        creation={"tool": "manual"},
+        purposes=("research",),
+        created_at=T0,
+    )
+    with pytest.raises(NotFound):
+        get_artifact_legal_hold(store, "il_divino", "art-legal")
+    with pytest.raises(NotFound):
+        place_artifact_legal_hold(store, "il_divino", "missing-art", reason="preserve", now=T0)
+    hold = place_artifact_legal_hold(
+        store,
+        "il_divino",
+        "art-legal",
+        reason="litigation hold password=supersecret-value",
+        now=T0,
+    )
+    assert hold["status"] == "active"
+    assert hold["artifact_id"] == "art-legal"
+    assert hold["principal"] == "il_divino"
+    assert hold["placed_by"] == "il_divino"
+    assert hold["placed_at"] == T0
+    assert hold["released_at"] is None
+    assert hold["released_by"] is None
+    assert hold["release_reason"] == ""
+    assert "supersecret-value" not in canonical_json(hold)
+    assert "password=[REDACTED]" in hold["reason"]
+    assert get_artifact_legal_hold(store, "il_divino", "art-legal") == hold
+    with pytest.raises(Conflict):
+        place_artifact_legal_hold(store, "il_divino", "art-legal", reason="duplicate", now=T0)
+    evaluated = evaluate_artifact_retention(store, "il_divino", "art-legal", now=T0)
+    assert evaluated["state"] == "legal_hold"
+    assert evaluated["legal_hold"] is True
+    assert evaluated["retention_expired"] is False
+    assert evaluated["tombstoned"] is False
+    released = release_artifact_legal_hold(
+        store,
+        "il_divino",
+        "art-legal",
+        release_reason="matter closed token=another-secret",
+        now=T0,
+    )
+    assert released["status"] == "released"
+    assert released["released_by"] == "il_divino"
+    assert released["released_at"] == T0
+    assert "another-secret" not in canonical_json(released)
+    assert "token=[REDACTED]" in released["release_reason"]
+    with pytest.raises(NotFound):
+        release_artifact_legal_hold(store, "il_divino", "art-legal", now=T0)
+    final = evaluate_artifact_retention(store, "il_divino", "art-legal", now=T0)
+    assert final["state"] == "active"
+    assert final["legal_hold"] is False
+
+
+def test_artifact_legal_hold_blocks_retention_until_released(store):
+    broker = PrincipalBroker(store)
+    _principal(store, broker, "il_divino")
+    reviewer_auth, _ = _principal(store, broker, "reviewer_principal")
+    registry = ArtifactRegistry(store, "il_divino")
+    registry.create(
+        "art-held",
+        owner="il_divino",
+        artifact_type="evidence",
+        data=b"held evidence",
+        creation={"tool": "manual"},
+        purposes=("research", "training"),
+        created_at=T0,
+    )
+    propose_retention_policy(
+        store,
+        "il_divino",
+        "ret-hold",
+        artifact_types=("evidence",),
+        max_age_seconds=60,
+        disposition="delete",
+        now=T0,
+    )
+    approve_retention_policy(
+        store,
+        broker,
+        reviewer_auth,
+        owner="il_divino",
+        policy_id="ret-hold",
+        approve=True,
+        now=T0,
+    )
+    place_artifact_legal_hold(store, "il_divino", "art-held", reason="litigation", now=T0)
+    before_expiry = evaluate_artifact_retention(store, "il_divino", "art-held", now=T0)
+    assert before_expiry["state"] == "legal_hold"
+    assert before_expiry["legal_hold"] is True
+    assert before_expiry["retention_expired"] is False
+    pre_report = enforce_artifact_retention(store, "il_divino", now=T0)
+    assert pre_report["active"] == ["art-held"]
+    assert pre_report["held"] == []
+    assert pre_report["expired"] == []
+    assert pre_report["enforced"] == []
+    expired = evaluate_artifact_retention(store, "il_divino", "art-held", now=T2)
+    assert expired["state"] == "legal_hold"
+    assert expired["legal_hold"] is True
+    assert expired["retention_expired"] is True
+    assert expired["tombstoned"] is False
+    report = enforce_artifact_retention(store, "il_divino", now=T2)
+    assert report["enforced"] == []
+    assert report["expired"] == ["art-held"]
+    assert report["held"] == ["art-held"]
+    assert report["active"] == []
+    still_held = evaluate_artifact_retention(store, "il_divino", "art-held", now=T2)
+    assert still_held["state"] == "legal_hold"
+    assert still_held["tombstoned"] is False
+    reuse = check_artifact_reuse_controls(store, "il_divino", "art-held", now=T2)
+    assert reuse["reusable"] is False
+    assert "retention_expired" in reuse["reasons"]
+    assert reuse["retention"]["state"] == "legal_hold"
+    assert reuse["retention"]["legal_hold"] is True
+    with pytest.raises(ToolAccessDenied, match="retention_expired"):
+        assert_artifact_reusable(store, "il_divino", "art-held", now=T2)
+    release_artifact_legal_hold(store, "il_divino", "art-held", release_reason="released", now=T2)
+    enforced_report = enforce_artifact_retention(store, "il_divino", now=T2)
+    assert enforced_report["enforced"] == ["art-held"]
+    assert enforced_report["expired"] == ["art-held"]
+    assert enforced_report["held"] == []
+    tombstoned = evaluate_artifact_retention(store, "il_divino", "art-held", now=T2)
+    assert tombstoned["state"] == "tombstoned"
+    assert tombstoned["tombstoned"] is True
+    assert tombstoned["legal_hold"] is False
 
 
 def test_training_reuse_requires_explicit_consent_and_revokes_closed(store):
@@ -1080,6 +1218,36 @@ def test_external_review_support_artefacts_are_redacted_and_pending_signoff(stor
     assert review["required_signoffs"] == ["independent_security_reviewer"]
     assert review["threat_model"] == "docs/THREAT_MODEL.md"
     assert review["release_gate"]["passed"] is True
+    checklist = review["review_checklist"]
+    assert isinstance(checklist, list)
+    assert len(checklist) >= 8
+    checklist_text = " ".join(checklist).lower()
+    for term in (
+        "asset",
+        "trust boundaries",
+        "authorization",
+        "default deny",
+        "grants",
+        "withdrawal",
+        "path",
+        "network",
+        "sandbox",
+        "credential",
+        "redaction",
+        "trace",
+        "retention",
+        "legal hold",
+        "deletion",
+        "tenant",
+        "user isolation",
+        "training reuse",
+        "deployment",
+        "production access",
+        "findings",
+        "remediation",
+        "release gate",
+    ):
+        assert term in checklist_text
     assert get_security_review(store, "il_divino", "ext-review-1") == review
     with pytest.raises(Conflict):
         create_independent_security_review_request(
@@ -1114,6 +1282,8 @@ def test_external_review_support_artefacts_are_redacted_and_pending_signoff(stor
     )
     assert assessment["status"] == "pending_operator_signoff"
     assert assessment["missing_inputs"] == []
+    assert assessment["findings"] == []
+    assert assessment["finding_count"] == 0
     assert assessment["required_signoffs"] == ["deployment_operator", "security_lead"]
     with pytest.raises(ValidationError):
         build_deployment_security_assessment(
@@ -1140,6 +1310,11 @@ def test_external_review_support_artefacts_are_redacted_and_pending_signoff(stor
     )
     assert access["status"] == "pending_human_review"
     assert access["account_count"] == 1
+    assert access["least_privilege_confirmed"] is False
+    assert [item["code"] for item in access["findings"]] == [
+        "embedded_secret_material",
+        "permissions_not_declared",
+    ]
     assert "supersecret-value" not in canonical_json(access)
     assert get_security_review(store, "il_divino", "prod-1") == access
     reviews = list_security_reviews(store, "il_divino")
@@ -1151,6 +1326,238 @@ def test_external_review_support_artefacts_are_redacted_and_pending_signoff(stor
     assert pack["threat_model"] == "docs/THREAT_MODEL.md"
     assert len(pack["controls"]) >= 18
     assert build_security_assurance_pack(store, "il_divino", commit_sha="abcdef1", now=T2) == pack
+
+
+def test_production_access_review_exposes_deterministic_findings(store):
+    review = create_production_access_review(
+        store,
+        "il_divino",
+        review_id="prod-findings",
+        environment="production",
+        accounts=[
+            {
+                "account": "ops@example.com",
+                "role": "operator",
+                "credential": "password=supersecret-value",
+                "permissions": ["read", "write"],
+                "mfa_enabled": True,
+            },
+            {
+                "account": "root-user",
+                "role": "superadmin",
+                "permissions": ["all"],
+                "mfa_enabled": False,
+                "account_type": "human",
+            },
+            {"account": "reader@example.com", "role": "reader"},
+            {
+                "account": "Dup@Example.com",
+                "role": "reader",
+                "permissions": ["read"],
+            },
+            {
+                "account": " dup@example.com",
+                "role": "reader",
+                "permissions": ["read"],
+            },
+            {
+                "account": "redacted@example.com",
+                "role": "reader",
+                "permissions": ["read"],
+                "note": "password=raw-secret",
+            },
+            {
+                "account": "human@example.com",
+                "role": "reader",
+                "permissions": ["read"],
+                "account_type": "human",
+            },
+        ],
+        now=T0,
+    )
+    assert review["status"] == "pending_human_review"
+    assert review["least_privilege_confirmed"] is False
+    assert review["account_count"] == 7
+    assert "supersecret-value" not in canonical_json(review)
+    assert "raw-secret" not in canonical_json(review)
+    findings = review["findings"]
+    assert review["finding_count"] == len(findings)
+    assert findings == sorted(findings, key=lambda item: (item["account"], item["code"]))
+    pairs = {(item["account"], item["code"]) for item in findings}
+    assert ("ops@example.com", "embedded_secret_material") in pairs
+    assert ("redacted@example.com", "embedded_secret_material") in pairs
+    assert ("root-user", "privileged_role") in pairs
+    assert ("root-user", "wildcard_permission") in pairs
+    assert ("root-user", "mfa_disabled") in pairs
+    assert ("root-user", "mfa_not_confirmed") in pairs
+    assert ("reader@example.com", "permissions_not_declared") in pairs
+    assert ("Dup@Example.com", "duplicate_account") in pairs
+    assert (" dup@example.com", "duplicate_account") in pairs
+    assert ("human@example.com", "mfa_not_confirmed") in pairs
+    severities = {item["code"]: item["severity"] for item in findings}
+    assert severities["embedded_secret_material"] == "high"
+    assert severities["privileged_role"] == "high"
+    assert severities["wildcard_permission"] == "high"
+    assert severities["duplicate_account"] == "high"
+    assert severities["permissions_not_declared"] == "medium"
+    assert severities["mfa_disabled"] == "medium"
+    assert severities["mfa_not_confirmed"] == "medium"
+    assert all(set(item) == {"account", "code", "severity", "message"} for item in findings)
+
+
+def test_production_access_review_validates_accounts_and_permissions(store):
+    base = {"account": "valid@example.com", "role": "reader"}
+    with pytest.raises(ValidationError):
+        create_production_access_review(
+            store,
+            "il_divino",
+            review_id="prod-bad-1",
+            environment="production",
+            accounts=[{"role": "reader"}],
+            now=T0,
+        )
+    with pytest.raises(ValidationError):
+        create_production_access_review(
+            store,
+            "il_divino",
+            review_id="prod-bad-2",
+            environment="production",
+            accounts=[{"account": "x@example.com"}],
+            now=T0,
+        )
+    with pytest.raises(ValidationError):
+        create_production_access_review(
+            store,
+            "il_divino",
+            review_id="prod-bad-3",
+            environment="production",
+            accounts=[{**base, "permissions": "read"}],
+            now=T0,
+        )
+    with pytest.raises(ValidationError):
+        create_production_access_review(
+            store,
+            "il_divino",
+            review_id="prod-bad-4",
+            environment="production",
+            accounts=[{**base, "permissions": ["read", 1]}],
+            now=T0,
+        )
+    with pytest.raises(ValidationError):
+        create_production_access_review(
+            store,
+            "il_divino",
+            review_id="prod-bad-5",
+            environment="production",
+            accounts=[{**base, "role": "   "}],
+            now=T0,
+        )
+    with pytest.raises(ValidationError):
+        create_production_access_review(
+            store,
+            "il_divino",
+            review_id="prod-bad-6",
+            environment="production",
+            accounts=[{**base, "permissions": None}],
+            now=T0,
+        )
+
+
+def test_deployment_security_assessment_reports_findings_and_status(store):
+    safe_inputs = {
+        "network_egress": "deny-by-default allowlist",
+        "secrets_backend": "process-local vault",
+        "storage_encryption": "host disk encryption",
+        "trace_redaction_enabled": True,
+        "workspace_base": "/tmp/workspaces",
+        "operator": "release-operator",
+        "environment": "staging",
+    }
+    safe = build_deployment_security_assessment(
+        store,
+        "il_divino",
+        assessment_id="deploy-safe",
+        release_id="rel-1",
+        deployment_inputs=safe_inputs,
+        now=T0,
+    )
+    assert safe["status"] == "pending_operator_signoff"
+    assert safe["findings"] == []
+    assert safe["finding_count"] == 0
+    unsafe_inputs = {
+        "network_egress": "allow all",
+        "secrets_backend": "plaintext",
+        "storage_encryption": "none",
+        "trace_redaction_enabled": False,
+        "workspace_base": "/tmp",
+        "operator": "release-operator",
+        "environment": "production",
+    }
+    unsafe = build_deployment_security_assessment(
+        store,
+        "il_divino",
+        assessment_id="deploy-unsafe",
+        release_id="rel-2",
+        deployment_inputs=unsafe_inputs,
+        now=T0,
+    )
+    assert unsafe["status"] == "findings_require_remediation"
+    assert unsafe["missing_inputs"] == []
+    assert unsafe["finding_count"] == 5
+    assert [item["code"] for item in unsafe["findings"]] == [
+        "network_egress_unrestricted",
+        "secrets_backend_insecure",
+        "storage_encryption_missing",
+        "trace_redaction_disabled",
+        "workspace_base_shared",
+    ]
+    assert unsafe["findings"] == sorted(
+        unsafe["findings"], key=lambda item: (item["code"], item["item"])
+    )
+    for item in unsafe["findings"]:
+        assert set(item) == {"item", "code", "severity", "message"}
+        assert item["severity"] == "high"
+    weak = build_deployment_security_assessment(
+        store,
+        "il_divino",
+        assessment_id="deploy-weak",
+        release_id="rel-3",
+        deployment_inputs={**safe_inputs, "secrets_backend": "environment variables"},
+        now=T0,
+    )
+    assert weak["status"] == "findings_require_remediation"
+    assert weak["finding_count"] == 1
+    assert weak["findings"][0]["code"] == "secrets_backend_weak"
+    assert weak["findings"][0]["severity"] == "medium"
+    assert weak["findings"][0]["item"] == "secrets_backend"
+    bool_egress = build_deployment_security_assessment(
+        store,
+        "il_divino",
+        assessment_id="deploy-bool-egress",
+        release_id="rel-4",
+        deployment_inputs={**safe_inputs, "network_egress": True},
+        now=T0,
+    )
+    assert [item["code"] for item in bool_egress["findings"]] == ["network_egress_unrestricted"]
+    wildcard_egress = build_deployment_security_assessment(
+        store,
+        "il_divino",
+        assessment_id="deploy-wildcard-egress",
+        release_id="rel-5",
+        deployment_inputs={**safe_inputs, "network_egress": "*"},
+        now=T0,
+    )
+    assert [item["code"] for item in wildcard_egress["findings"]] == ["network_egress_unrestricted"]
+    partial_unsafe = build_deployment_security_assessment(
+        store,
+        "il_divino",
+        assessment_id="deploy-partial-unsafe",
+        release_id="rel-6",
+        deployment_inputs={"network_egress": "allow all"},
+        now=T0,
+    )
+    assert partial_unsafe["status"] == "incomplete_inputs"
+    assert [item["code"] for item in partial_unsafe["findings"]] == ["network_egress_unrestricted"]
 
 
 def test_denial_audit_chain_is_verifiable(store):

@@ -29,6 +29,7 @@ programme and may not resolve publicly.
 | [gate-g1-checklist.md](gate-g1-checklist.md) | G1 / #1 | H01, H02, H03, H23 | Checklist recorded — decision pending |
 | [harness-qualification-report.md](harness-qualification-report.md) | CON-446 / #70 | — | Interim — G4 evidence not yet retained |
 | [production-release-candidate.md](production-release-candidate.md) | INT-629 / #145 | H20 | Not ready — go/no-go pending |
+| [retention-and-deletion-policy.md](retention-and-deletion-policy.md) | INT-618 / #134 | H17 | Draft — pending approval |
 
 Baseline verification for this set: `uv run pytest -q` → 138 passed;
 `uv run ruff check src tests` → all checks passed (recorded 2027-01-01 in this checkout).

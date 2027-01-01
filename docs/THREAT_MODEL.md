@@ -1,6 +1,7 @@
 # Threat model and isolation assurance (H06 / H42)
 
-Status: implemented logical-isolation threat model for the principal-independent harness.
+Status: implemented logical-isolation threat model for the principal-independent harness;
+H13 approval of the security boundaries is pending.
 This document records trust boundaries, protected assets, implemented controls, supported
 deployment profiles and explicitly unsupported security claims. It is the assurance companion
 to `docs/ARCHITECTURE.md` and the R12 controls in
@@ -123,7 +124,8 @@ non-disclosure guarantee; see the unsupported claims below for timing side chann
 This section is the concrete threat model for principals that invoke sandboxed tools through
 the harness. It complements the R12 principal-isolation model above; all controls are
 deterministic, offline-testable library contracts in `src/il_conduttore/security.py` with
-evidence in `tests/test_security_programme.py`.
+evidence in `tests/test_security_programme.py`. Status: implemented draft — controls are
+implemented and tested, with H13 approval of the security boundaries pending.
 
 ### Trust boundaries and assumptions
 
@@ -138,7 +140,7 @@ evidence in `tests/test_security_programme.py`.
 | Credentials and traces | Secrets must not leak | Runtime credentials live in principal-scoped digests/metadata and are never returned in tool output. Trace/log/error redaction removes known secret patterns and sensitive keys before persistence or display. |
 | Retrieved / tool output content | Data, not authority | External content is wrapped in an explicit untrusted-content envelope; `AuthorityPolicy` forbids treating it as instructions, tool authorization, approvals or grant changes. |
 | Human approval | Separate authenticated human principal | Sensitive operations require an approval request that binds principal, capability, operation, argument digest, session and policy snapshot. Decisions require a distinct approver with a human-approval capability; tokens are scoped, single-use, expiring and invalid on argument/session/policy drift. |
-| Artifacts and evidence | Untrusted lifecycle input | Artifact create/update/read lifecycle enforces principal ownership, schema/size limits, provenance, retention windows and legal-hold blocks; deletion/expiry is audited and cannot remove held or unexpired items. |
+| Artifacts and evidence | Untrusted lifecycle input | Artifact create/update/read lifecycle enforces principal ownership, schema/size limits and provenance. Approved retention policies create immutable, audited tombstones on expiry (`artifact.retention.enforced`); active legal holds prevent enforcement/tombstoning until released, and expired held artifacts remain listed as `expired`/`held` and are not tombstoned. Reuse is blocked for expired or tombstoned artifacts (`retention_expired`). See [retention and deletion policy](governance/retention-and-deletion-policy.md). |
 
 ### Adversaries and concrete scenarios
 
@@ -153,7 +155,7 @@ evidence in `tests/test_security_programme.py`.
 | Approval token is replayed, used by another principal/session, or after arguments change. | `approval_replay`, `approval_binding_mismatch` or `approval_expired`; single-use consumption recorded. | `request_tool_approval`, `decide_tool_approval`, `verify_tool_approval`, #50 |
 | Generated code attempts filesystem/network/credential access or unsafe imports outside the sandbox profile. | `generated_code_policy_violation` and sandbox profile denial; code is never executed in-process. | `validate_generated_code`, #52 |
 | Handler or trace tries to persist API keys, bearer tokens or private keys. | Secrets redacted from persisted traces/logs and denial messages; credential values unavailable to tools. | `CredentialVault`, `redact_text`, `record_trace`, #48/#67 |
-| Malicious or accidental artifact retention/deletion attempts to remove evidence or keep data beyond retention. | `retention_violation` / `legal_hold` / ownership denial; lifecycle event audited. | artifact lifecycle enforcement, #132/#133 |
+| Malicious or accidental artifact retention/deletion attempts to remove evidence or keep data beyond retention. | Expired artifacts are tombstoned unless an active legal hold blocks enforcement; held artifacts are reported in `held` and `expired` but not `enforced`, reuse is denied with `retention_expired`, and duplicate active holds raise `Conflict`. Lifecycle events are audited. | `evaluate_artifact_retention`, `enforce_artifact_retention`, `place_artifact_legal_hold`, `release_artifact_legal_hold`, #132/#133 |
 | Cross-tenant user tries to read another tenant's tool records/artifacts. | Tenant/user isolation validation denies with no existence oracle; denial audited. | `assert_tenant_user_access`, `verify_tenant_user_isolation`, #134 |
 | Training reuse of data without consent/scope, or after withdrawal. | `training_consent_required` / `training_scope_denied`; reuse request denied and recorded. | `grant_training_consent`, `validate_training_reuse`, `authorize_training_reuse`, #135 |
 | Security finding is recorded critical/high and release is attempted. | Release gate fails until remediation is recorded with evidence and verified by a distinct actor; remediation is audited. | `record_security_finding`, `remediate_security_finding`, `assert_security_release_gate`, #139 |
@@ -162,12 +164,20 @@ evidence in `tests/test_security_programme.py`.
 
 - The library models logical sandbox/workspace boundaries, not kernel-level syscall, cgroup or
   hardware isolation; production deployment must enforce equivalent OS/container/network
-  controls and obtain the deployment security assessment (#136).
-- Independent security review (#54), deployment security assessment (#136) and production access
-  review (#140) require human/real-environment evidence and remain pending sign-off. The
-  repository supplies redacted, deterministic support artefacts via
+  controls and complete the [deployment security assessment](operations/deployment-security-assessment.md)
+  (#138; historically listed as #136) with real-environment evidence.
+- Independent security review (#57; historically listed as #54),
+  [deployment security assessment](operations/deployment-security-assessment.md)
+  (#138) and [production access review](operations/production-access-review.md) (#140)
+  require human/real-environment evidence and remain pending sign-off. The repository
+  supplies redacted, deterministic support artefacts via
   `create_independent_security_review_request`, `build_deployment_security_assessment` and
   `create_production_access_review`, plus `build_security_assurance_pack`.
+- The [retention and deletion policy](governance/retention-and-deletion-policy.md) (#134) is a
+  draft pending H17 approval; retention tombstones and legal holds are logical store
+  controls and do not remove uncontrolled exports or backups. The deployment assessment
+  and production access review templates still require H19 and H13/human sign-off
+  respectively.
 - Redaction is pattern/known-secret based; novel secret formats must be added to policy,
   and secrets already exposed to untrusted recipients cannot be recalled by the harness.
 - Availability, quota exhaustion and side-channel resistance are outside the logical model;
@@ -182,7 +192,7 @@ uv run ruff check src/il_conduttore/security.py tests/test_security_programme.py
 
 The programme suite exercises positive and adversarial cases for every implementable control,
 including denial audit-chain verification (`store.verify_ledger("harness")`) and redaction of
-test canaries from traces, errors and review artefacts. External sign-off controls (#54, #136,
+test canaries from traces, errors and review artefacts. External sign-off controls (#57, #138,
 #140) are represented by generated pending artefacts and are explicitly tracked as blocked
 until a qualified human or production environment completes them.
 

@@ -29,6 +29,8 @@ Deployment procedures live in `docs/operations/deployment*.md`
 | [post-release-review-template.md](post-release-review-template.md) | #148 | Template |
 | [cohort.md](cohort.md) | #115 cohort | Draft — pending H18 approval |
 | [alternatives-comparison-template.md](alternatives-comparison-template.md) | #142 | Template — needs approved alternatives & H09 |
+| [deployment-security-assessment.md](deployment-security-assessment.md) | #138 deployment security assessment (INT-622) | Template — pending H19 and deployment operator sign-off |
+| [production-access-review.md](production-access-review.md) | #140 production access review (INT-624) | Template — pending H13 sign-off |
 
 Rules for every artefact: no target is "approved" by this directory
 alone — approval is the named human dependency on the issue.

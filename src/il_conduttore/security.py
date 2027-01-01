@@ -71,6 +71,7 @@ TRAINING_CONSENTS_KIND = "training_consents"
 SECURITY_REVIEWS_KIND = "security_reviews"
 TENANT_BINDINGS_KIND = "tenant_bindings"
 TRAINING_REUSE_DECISIONS_KIND = "training_reuse_decisions"
+ARTIFACT_LEGAL_HOLDS_KIND = "artifact_legal_holds"
 
 TOOL_OPERATIONS = frozenset(
     {
@@ -105,6 +106,7 @@ PROTECTED_SYSTEM_KINDS = frozenset(
         "security_reviews",
         "tenant_bindings",
         "training_reuse_decisions",
+        "artifact_legal_holds",
     }
 )
 
@@ -3291,6 +3293,147 @@ def _retention_rid(artifact_id: str) -> str:
     return _safe_rid("retention", artifact_id)
 
 
+def _legal_hold_rid(artifact_id: str) -> str:
+    return _safe_rid("legalhold", artifact_id)
+
+
+def get_artifact_legal_hold(store: Store, principal: str, artifact_id: str) -> dict[str, Any]:
+    check_id(principal, "principal id")
+    check_id(artifact_id, "artifact id")
+    try:
+        record = store.get_record(
+            principal, ARTIFACT_LEGAL_HOLDS_KIND, _legal_hold_rid(artifact_id)
+        )
+    except NotFound:
+        raise NotFound(f"artifact legal hold for {artifact_id}") from None
+    if record.get("principal") != principal or record.get("artifact_id") != artifact_id:
+        raise NotFound(f"artifact legal hold for {artifact_id}")
+    return record
+
+
+def _has_active_legal_hold(store: Store, principal: str, artifact_id: str) -> bool:
+    rid = _legal_hold_rid(artifact_id)
+    if not store.has_record(principal, ARTIFACT_LEGAL_HOLDS_KIND, rid):
+        return False
+    record = store.get_record(principal, ARTIFACT_LEGAL_HOLDS_KIND, rid)
+    return (
+        record.get("principal") == principal
+        and record.get("artifact_id") == artifact_id
+        and record.get("status") == "active"
+    )
+
+
+def place_artifact_legal_hold(
+    store: Store,
+    principal: str,
+    artifact_id: str,
+    *,
+    reason: str,
+    registry: Any = None,
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Place an active legal hold on an artefact, preserving it from retention."""
+    timestamp = _now(now)
+    check_id(principal, "principal id")
+    check_id(artifact_id, "artifact id")
+    reason_text = _require_text(reason, "legal hold reason", max_length=1000)
+    stored_reason = redact_text(reason_text)
+    if registry is None:
+        from .artifacts import ArtifactRegistry
+
+        registry = ArtifactRegistry(store, principal)
+    registry.get(artifact_id)
+    rid = _legal_hold_rid(artifact_id)
+    if store.has_record(principal, ARTIFACT_LEGAL_HOLDS_KIND, rid):
+        existing = store.get_record(principal, ARTIFACT_LEGAL_HOLDS_KIND, rid)
+        if existing.get("principal") != principal or existing.get("artifact_id") != artifact_id:
+            raise ValidationError("artifact legal hold record mismatch")
+        if existing.get("status") == "active":
+            raise Conflict(f"active legal hold already exists for {artifact_id}")
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "artifact_id": artifact_id,
+        "principal": principal,
+        "status": "active",
+        "reason": stored_reason,
+        "placed_at": timestamp,
+        "placed_by": principal,
+        "released_at": None,
+        "released_by": None,
+        "release_reason": "",
+    }
+    stored = store.put_record(principal, ARTIFACT_LEGAL_HOLDS_KIND, rid, record, immutable=False)
+    store.append_event(
+        principal,
+        "artifact.legal_hold.placed",
+        {
+            "artifact_id": artifact_id,
+            "reason": stored_reason,
+            "placed_by": principal,
+            "status": "active",
+        },
+        actor=principal,
+        timestamp=timestamp,
+    )
+    return stored
+
+
+def release_artifact_legal_hold(
+    store: Store,
+    principal: str,
+    artifact_id: str,
+    *,
+    release_reason: str = "",
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Release an active legal hold, allowing ordinary retention enforcement."""
+    timestamp = _now(now)
+    check_id(principal, "principal id")
+    check_id(artifact_id, "artifact id")
+    if not isinstance(release_reason, str):
+        raise ValidationError("release reason must be a string")
+    if len(release_reason) > 1000:
+        raise ValidationError("release reason exceeds 1000 characters")
+    if "\x00" in release_reason:
+        raise ValidationError("release reason must not contain NUL bytes")
+    stored_release_reason = redact_text(release_reason)
+    try:
+        record = get_artifact_legal_hold(store, principal, artifact_id)
+    except NotFound:
+        raise NotFound(f"active legal hold for {artifact_id}") from None
+    if record.get("status") != "active":
+        raise NotFound(f"active legal hold for {artifact_id}")
+    updated = dict(record)
+    updated.update(
+        {
+            "status": "released",
+            "released_at": timestamp,
+            "released_by": principal,
+            "release_reason": stored_release_reason,
+        }
+    )
+    stored = store.put_record(
+        principal,
+        ARTIFACT_LEGAL_HOLDS_KIND,
+        _legal_hold_rid(artifact_id),
+        updated,
+        immutable=False,
+    )
+    store.append_event(
+        principal,
+        "artifact.legal_hold.released",
+        {
+            "artifact_id": artifact_id,
+            "release_reason": stored_release_reason,
+            "released_by": principal,
+            "status": "released",
+        },
+        actor=principal,
+        timestamp=timestamp,
+    )
+    return stored
+
+
 def evaluate_artifact_retention(
     store: Store,
     principal: str,
@@ -3311,6 +3454,7 @@ def evaluate_artifact_retention(
     artifact_type = manifest.get("artifact_type")
     created_at = manifest.get("created_at")
     _check_timestamp(created_at, "artifact created_at")
+    held = _has_active_legal_hold(store, principal, artifact_id)
     enforcement = None
     rid = _retention_rid(artifact_id)
     if store.has_record(principal, RETENTION_ENFORCEMENTS_KIND, rid):
@@ -3328,6 +3472,7 @@ def evaluate_artifact_retention(
             "state": "tombstoned",
             "retention_expired": True,
             "tombstoned": True,
+            "legal_hold": held,
             "enforced_at": enforcement.get("enforced_at"),
         }
     policy = _matching_retention_policy(store, principal, artifact_type)
@@ -3340,9 +3485,10 @@ def evaluate_artifact_retention(
             "disposition": None,
             "max_age_seconds": None,
             "expires_at": None,
-            "state": "active",
+            "state": "legal_hold" if held else "active",
             "retention_expired": False,
             "tombstoned": False,
+            "legal_hold": held,
             "enforced_at": None,
         }
     expires_at = _add_seconds(created_at, int(policy["max_age_seconds"]))
@@ -3355,9 +3501,10 @@ def evaluate_artifact_retention(
         "disposition": policy["disposition"],
         "max_age_seconds": policy["max_age_seconds"],
         "expires_at": expires_at,
-        "state": "expired" if expired else "active",
+        "state": "legal_hold" if held else ("expired" if expired else "active"),
         "retention_expired": expired,
         "tombstoned": False,
+        "legal_hold": held,
         "enforced_at": None,
     }
 
@@ -3379,6 +3526,7 @@ def enforce_artifact_retention(
     manifests = registry.list()
     enforced: list[str] = []
     expired: list[str] = []
+    held: list[str] = []
     active: list[str] = []
     for manifest in manifests:
         if not isinstance(manifest, Mapping) or "artifact_id" not in manifest:
@@ -3394,6 +3542,9 @@ def enforce_artifact_retention(
             active.append(artifact_id)
             continue
         expired.append(artifact_id)
+        if status["legal_hold"]:
+            held.append(artifact_id)
+            continue
         rid = _retention_rid(artifact_id)
         if store.has_record(principal, RETENTION_ENFORCEMENTS_KIND, rid):
             continue
@@ -3428,6 +3579,7 @@ def enforce_artifact_retention(
         "checked": len(manifests),
         "enforced": enforced,
         "expired": sorted(expired),
+        "held": sorted(held),
         "active": sorted(active),
         "evaluated_at": timestamp,
     }
@@ -3458,7 +3610,7 @@ def check_artifact_reuse_controls(
         store, principal, artifact_id, registry=registry, now=timestamp
     )
     reasons: list[str] = []
-    if retention["state"] in {"expired", "tombstoned"}:
+    if retention["retention_expired"] or retention["state"] == "tombstoned":
         reasons.append("retention_expired")
     kwargs: dict[str, Any] = {}
     if purpose is not None:
@@ -4351,6 +4503,17 @@ EXTERNAL_REVIEW_STATUSES = frozenset(
     {"pending_human_review", "pending_independent_review", "pending_operator_signoff"}
 )
 
+INDEPENDENT_REVIEW_CHECKLIST: list[str] = [
+    "Review asset inventory and trust boundaries across tool execution surfaces.",
+    "Review authorization enforcement for default deny, grants and withdrawal paths.",
+    "Review filesystem path, network egress and generated-code sandbox boundaries.",
+    "Review credential handling, redaction controls and trace persistence safety.",
+    "Review retention policies, legal hold enforcement and deletion or tombstone handling.",
+    "Review tenant and user isolation plus training reuse consent and revocations.",
+    "Review deployment security assessment and production access review evidence.",
+    "Review security findings remediation evidence and the fail-closed release gate.",
+]
+
 SECURITY_CONTROL_INVENTORY: tuple[dict[str, Any], ...] = (
     {
         "control": "audit_authorization_enforcement",
@@ -4502,6 +4665,7 @@ def create_independent_security_review_request(
         "commit_sha": sha_text,
         "threat_model": THREAT_MODEL_REFERENCE,
         "controls": _control_inventory(),
+        "review_checklist": list(INDEPENDENT_REVIEW_CHECKLIST),
         "release_gate": {
             "passed": gate["passed"],
             "findings": gate["findings"],
@@ -4530,6 +4694,10 @@ def create_independent_security_review_request(
         timestamp=timestamp,
     )
     return stored
+
+
+def _contains_word_term(text: str, terms: Iterable[str]) -> bool:
+    return any(re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text) for term in terms)
 
 
 def build_deployment_security_assessment(
@@ -4576,7 +4744,92 @@ def build_deployment_security_assessment(
                 "status": "evidence_provided" if provided else "missing",
             }
         )
-    status = "pending_operator_signoff" if not missing else "incomplete_inputs"
+    findings: list[dict[str, Any]] = []
+
+    def _provided(item: str) -> bool:
+        return item in inputs and inputs[item] not in (None, "")
+
+    def _add_deployment_finding(item: str, code: str, severity: str, message: str) -> None:
+        findings.append({"item": item, "code": code, "severity": severity, "message": message})
+
+    if _provided("network_egress"):
+        egress = inputs["network_egress"]
+        unrestricted = egress is True
+        if isinstance(egress, str):
+            lowered = egress.strip().lower()
+            unrestricted = (
+                unrestricted
+                or lowered in {"*", "any", "all"}
+                or _contains_word_term(
+                    lowered,
+                    (
+                        "allow all",
+                        "allow-all",
+                        "allow any",
+                        "allow-any",
+                        "unrestricted",
+                        "no restrictions",
+                        "no-restrictions",
+                    ),
+                )
+            )
+        if unrestricted:
+            _add_deployment_finding(
+                "network_egress",
+                "network_egress_unrestricted",
+                "high",
+                "Network egress is configured as unrestricted.",
+            )
+    if _provided("secrets_backend") and isinstance(inputs["secrets_backend"], str):
+        lowered = inputs["secrets_backend"].lower()
+        if _contains_word_term(lowered, ("none", "plaintext")):
+            _add_deployment_finding(
+                "secrets_backend",
+                "secrets_backend_insecure",
+                "high",
+                "Secrets backend uses an insecure storage mechanism.",
+            )
+        if _contains_word_term(lowered, ("env", "environment")):
+            _add_deployment_finding(
+                "secrets_backend",
+                "secrets_backend_weak",
+                "medium",
+                "Secrets backend relies on environment-based storage.",
+            )
+    if _provided("storage_encryption") and isinstance(inputs["storage_encryption"], str):
+        lowered = inputs["storage_encryption"].lower()
+        if _contains_word_term(lowered, ("none", "off", "disabled", "plaintext", "unencrypted")):
+            _add_deployment_finding(
+                "storage_encryption",
+                "storage_encryption_missing",
+                "high",
+                "Storage encryption is not enabled.",
+            )
+    if _provided("trace_redaction_enabled") and inputs["trace_redaction_enabled"] is not True:
+        _add_deployment_finding(
+            "trace_redaction_enabled",
+            "trace_redaction_disabled",
+            "high",
+            "Trace redaction is not enabled.",
+        )
+    if (
+        _provided("workspace_base")
+        and isinstance(inputs["workspace_base"], str)
+        and inputs["workspace_base"].strip() in {"/", "/tmp", "/var/tmp", "."}
+    ):
+        _add_deployment_finding(
+            "workspace_base",
+            "workspace_base_shared",
+            "high",
+            "Workspace base uses a shared root or temporary directory.",
+        )
+    findings.sort(key=lambda item: (item["code"], item["item"]))
+    if missing:
+        status = "incomplete_inputs"
+    elif findings:
+        status = "findings_require_remediation"
+    else:
+        status = "pending_operator_signoff"
     record = {
         "schema_version": SCHEMA_VERSION,
         "review_type": "deployment_security_assessment",
@@ -4587,6 +4840,8 @@ def build_deployment_security_assessment(
         "deployment_profile": profile,
         "deployment_inputs": inputs,
         "checklist": checklist,
+        "findings": findings,
+        "finding_count": len(findings),
         "missing_inputs": missing,
         "required_signoffs": ["deployment_operator", "security_lead"],
         "signed_off_by": [],
@@ -4612,6 +4867,64 @@ def build_deployment_security_assessment(
     return stored
 
 
+_SENSITIVE_ACCOUNT_KEY_NAMES = frozenset(
+    {"credential", "password", "secret", "token", "api_key", "private_key"}
+)
+
+
+def _contains_sensitive_account_keys(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if isinstance(key, str):
+                normalized = key.strip().lower().replace("-", "_")
+                if normalized in _SENSITIVE_ACCOUNT_KEY_NAMES:
+                    return True
+                parts = re.split(r"[^a-z0-9]+", normalized)
+                if any(part in _SENSITIVE_ACCOUNT_KEY_NAMES for part in parts):
+                    return True
+            if _contains_sensitive_account_keys(item):
+                return True
+    elif isinstance(value, (list, tuple)):
+        return any(_contains_sensitive_account_keys(item) for item in value)
+    return False
+
+
+def _account_permissions(account: Mapping[str, Any]) -> list[str] | None:
+    if "permissions" not in account:
+        return None
+    permissions = account["permissions"]
+    if isinstance(permissions, (str, bytes)) or not isinstance(permissions, Iterable):
+        raise ValidationError("production account permissions must be an iterable of strings")
+    values: list[str] = []
+    for item in permissions:
+        if not isinstance(item, str):
+            raise ValidationError("production account permissions must contain strings")
+        values.append(item)
+    return values
+
+
+def _role_is_privileged(role: str) -> bool:
+    tokens = [token for token in re.split(r"[^a-z0-9]+", role.lower()) if token]
+    for token in tokens:
+        if token in {
+            "admin",
+            "administrator",
+            "owner",
+            "root",
+            "superuser",
+            "superadmin",
+            "sysadmin",
+        }:
+            return True
+        if token.endswith(("admin", "owner")):
+            return True
+    return False
+
+
+def _access_finding(account: str, code: str, severity: str, message: str) -> dict[str, Any]:
+    return {"account": account, "code": code, "severity": severity, "message": message}
+
+
 def create_production_access_review(
     store: Store,
     principal: str,
@@ -4627,8 +4940,89 @@ def create_production_access_review(
     check_id(review_id, "review id")
     environment_text = _require_text(environment, "environment", max_length=100)
     normalized_accounts: list[dict[str, Any]] = []
+    entries: list[tuple[dict[str, Any], dict[str, Any], str, str, list[str] | None]] = []
     for account in accounts:
-        normalized_accounts.append(_redacted_mapping(account, "production account"))
+        if not isinstance(account, Mapping):
+            raise ValidationError("production account must be a mapping")
+        raw = dict(account)
+        redacted = _redacted_mapping(raw, "production account")
+        _require_text(raw.get("account"), "production account account", max_length=300)
+        _require_text(raw.get("role"), "production account role", max_length=200)
+        normalized_accounts.append(redacted)
+        entries.append((raw, redacted, redacted["account"], raw["role"], _account_permissions(raw)))
+    normalized_counts: dict[str, int] = {}
+    for raw, redacted, account_label, role_text, permissions in entries:
+        normalized = account_label.strip().lower()
+        normalized_counts[normalized] = normalized_counts.get(normalized, 0) + 1
+    findings: list[dict[str, Any]] = []
+    for raw, redacted, account_label, role_text, permissions in entries:
+        if _contains_sensitive_account_keys(raw) or REDACTED in canonical_json(redacted):
+            findings.append(
+                _access_finding(
+                    account_label,
+                    "embedded_secret_material",
+                    "high",
+                    "Account entry contains embedded secret material.",
+                )
+            )
+        if _role_is_privileged(role_text):
+            findings.append(
+                _access_finding(
+                    account_label,
+                    "privileged_role",
+                    "high",
+                    "Account role grants privileged access.",
+                )
+            )
+        if not permissions:
+            findings.append(
+                _access_finding(
+                    account_label,
+                    "permissions_not_declared",
+                    "medium",
+                    "Account permissions are missing or empty.",
+                )
+            )
+        elif any(
+            "*" in item or item.strip().lower() in {"all", "full", "admin"} for item in permissions
+        ):
+            findings.append(
+                _access_finding(
+                    account_label,
+                    "wildcard_permission",
+                    "high",
+                    "Account permissions include wildcard or full access.",
+                )
+            )
+        mfa_enabled = raw.get("mfa_enabled")
+        if mfa_enabled is False:
+            findings.append(
+                _access_finding(
+                    account_label,
+                    "mfa_disabled",
+                    "medium",
+                    "Multi-factor authentication is explicitly disabled.",
+                )
+            )
+        if raw.get("account_type") == "human" and mfa_enabled is not True:
+            findings.append(
+                _access_finding(
+                    account_label,
+                    "mfa_not_confirmed",
+                    "medium",
+                    "Human account does not confirm multi-factor authentication.",
+                )
+            )
+        if normalized_counts[account_label.strip().lower()] > 1:
+            findings.append(
+                _access_finding(
+                    account_label,
+                    "duplicate_account",
+                    "high",
+                    "Account appears more than once in the review.",
+                )
+            )
+    findings.sort(key=lambda item: (item["account"], item["code"]))
     record = {
         "schema_version": SCHEMA_VERSION,
         "review_type": "production_access_review",
@@ -4638,6 +5032,9 @@ def create_production_access_review(
         "status": "pending_human_review",
         "accounts": normalized_accounts,
         "account_count": len(normalized_accounts),
+        "findings": findings,
+        "finding_count": len(findings),
+        "least_privilege_confirmed": False,
         "required_signoffs": ["production_owner", "security_lead"],
         "reviewed_by": None,
         "reviewed_at": None,
